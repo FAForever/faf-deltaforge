@@ -1,0 +1,27 @@
+== server storage, all 37441 distinct contents ==
+raw 2967 MB | everything as full zstd (NOT allowed for derived) 797 MB
+patches only from baseline (+full for new) 707 MB | cheapest of baseline/prev 640 MB
+  copy        1049 contents, raw     135 MB, best-patch/full       0 MB
+  modified   26379 contents, raw    1008 MB, best-patch/full     107 MB
+  new        10013 contents, raw    1824 MB, best-patch/full     533 MB
+
+== client download (MB), steam baseline, zstd patches, no keyframes ==
+  target   scenario     download    all-full*
+    3630      fresh         12.1         39.6
+    3630   1 behind          0.2          0.4
+    3630  10 behind         11.9         39.1
+    3700      fresh         69.4         97.9
+    3700   1 behind          0.0          0.1
+    3700  10 behind         51.5         52.9
+    3750      fresh        103.2        159.4
+    3750   1 behind          0.0          0.3
+    3750  10 behind          3.1          5.6
+    3781      fresh        411.7        459.4
+    3781   1 behind          0.0          0.0
+    3781  10 behind        197.9        199.1
+    3840      fresh        469.7        502.3
+    3840   1 behind          0.0          0.0
+    3840  10 behind         13.8         17.5
+last 40 versions, mean download: 1 behind 6.50 MB, 10 behind 49.81 MB
+(*all-full = every changed file as full zstd, i.e. what plain file-level updates would cost; includes original content, so only a size reference)
+errors: 0; wrote out/patch_sizes.csv

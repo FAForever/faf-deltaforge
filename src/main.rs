@@ -2,6 +2,7 @@
 mod faf;
 mod inventory;
 mod manifest;
+mod simulate;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -48,6 +49,24 @@ enum Cmd {
         #[arg(long)]
         skip_md5: bool,
     },
+    /// Phase 3: zstd patch-from sizes per distinct overlay content and download scenarios.
+    Simulate {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        /// Baseline inventories; the FIRST is the one patches are generated from
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(long, default_value = "/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance")]
+        steam_root: PathBuf,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 19)]
+        level: i32,
+    },
     /// Build overlay-only manifests per version and measure zstd full/delta sizes.
     BuildManifests {
         #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
@@ -72,6 +91,9 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::ScanRetail { root, out } => inventory::scan(&root, &out),
         Cmd::DiffRetail { a, b, limit } => inventory::diff(&a, &b, limit),
+        Cmd::Simulate { dir, files_csv, logical_csv, baseline, steam_root, out, level } => {
+            simulate::run(&dir, &files_csv, &logical_csv, &baseline, &steam_root, &out, level)
+        }
         Cmd::BuildManifests { dir, files_csv, logical_csv, baseline, work, out, level } => {
             manifest::run(&dir, &files_csv, &logical_csv, &baseline, &work, &out, level)
         }

@@ -52,10 +52,8 @@ fn pct(v: &[usize], p: f64) -> usize {
     v[((v.len() - 1) as f64 * p) as usize]
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], work: &Path, out: &Path, level: i32) -> Result<()> {
-    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
-
-    // --- resolve manifest per version (overlay classes only)
+/// Overlay-only manifest (non-identical entries, sorted by path) for every manifest-changing version.
+pub fn resolve(rows: &[crate::faf::Row], parts: &[crate::faf::Part], id_names: &[String]) -> Vec<(u32, Vec<(Item, usize)>)> {
     let mut by_version: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         by_version.entry(r.version).or_default().push(i);
@@ -76,6 +74,14 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
         v_items.sort_by(|a, b| id_names[a.0.path as usize].cmp(&id_names[b.0.path as usize]));
         manifests.push((v, v_items));
     }
+
+    manifests
+}
+
+pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], work: &Path, out: &Path, level: i32) -> Result<()> {
+    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
+
+    let manifests = resolve(&rows, &parts, &id_names);
 
     // --- sha256 of each distinct (crc,size) overlay content, decompressing each part once
     let mut need: HashMap<(u32, u64), (usize, u32)> = HashMap::new();
