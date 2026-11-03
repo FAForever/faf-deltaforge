@@ -1,0 +1,66 @@
+
+== new contents (10013 checked, 1824 MB) ==
+  edition steam: leaking >=64B: 4386, >=1KB: 1249, >=64KB: 31; covered bytes (lower bound) 13.4 MB
+  edition gog: leaking >=64B: 4386, >=1KB: 1249, >=64KB: 31; covered bytes (lower bound) 13.4 MB
+    v3692   10942964 B file, leak steam    366047 B gog    366047 B  textures/ui/common/background/faction/faction-background-paint_aeon_bmp.dds
+    v3609     275985 B file, leak steam    185825 B gog    185825 B  schook/lua/platoon.lua
+    v3697     699208 B file, leak steam    180941 B gog    180941 B  env/seraphim ii/layers/tech_seraphim ii_normal.dds
+    v3609     205800 B file, leak steam    159385 B gog    159385 B  schook/lua/aibrain.lua
+    v3610     205908 B file, leak steam    159271 B gog    159271 B  schook/lua/aibrain.lua
+    v3611     206941 B file, leak steam    159258 B gog    159258 B  schook/lua/aibrain.lua
+    v3612     207098 B file, leak steam    159258 B gog    159258 B  schook/lua/aibrain.lua
+    v3612     206941 B file, leak steam    159258 B gog    159258 B  schook/lua/aibrain.lua.orig
+    v3613     206978 B file, leak steam    159258 B gog    159258 B  schook/lua/aibrain.lua
+    v3614     207082 B file, leak steam    159258 B gog    159258 B  schook/lua/aibrain.lua
+    v3625     217677 B file, leak steam    157701 B gog    157701 B  lua/aibrain.lua.orig
+    v3608     172647 B file, leak steam    146065 B gog    146065 B  schook/lua/aibrain.lua
+    v3692   10942964 B file, leak steam    131512 B gog    131512 B  textures/ui/common/background/faction/faction-background-paint_random_bmp.dds
+    v3608     163106 B file, leak steam    122365 B gog    122365 B  schook/lua/sim/unit.lua
+    v3609     164046 B file, leak steam    121703 B gog    121703 B  schook/lua/sim/unit.lua
+    v3611     163981 B file, leak steam    121703 B gog    121703 B  schook/lua/sim/unit.lua
+    v3612     164060 B file, leak steam    121703 B gog    121703 B  schook/lua/sim/unit.lua
+    v3614     164058 B file, leak steam    121703 B gog    121703 B  schook/lua/sim/unit.lua
+    v3608     786560 B file, leak steam     87829 B gog     87829 B  textures/ui/common/scx_menu/lan-game-lobby/power_panel_bmp.dds
+    v3608     786560 B file, leak steam     86026 B gog     86026 B  textures/ui/common/scx_menu/lan-game-lobby/power_panel-skirmish_bmp.dds
+
+== modified contents (26379 checked, 1008 MB) ==
+  edition steam: leaking >=64B: 2195, >=1KB: 312, >=64KB: 28; covered bytes (lower bound) 11.2 MB
+  edition gog: leaking >=64B: 2192, >=1KB: 312, >=64KB: 28; covered bytes (lower bound) 11.2 MB
+    v3759    5592532 B file, leak steam   3253273 B gog   3253273 B  units/urc1101/urc1101_specteam.dds
+    v3759    5592532 B file, leak steam   1188985 B gog   1188985 B  units/urc1301/urc1301_specteam.dds
+    v3759    5592532 B file, leak steam   1188985 B gog   1188985 B  units/urc1302/urc1302_specteam.dds
+    v3759    5592532 B file, leak steam    732106 B gog    732106 B  units/xrl0403/xrl0403_specteam.dds
+    v3751    5592560 B file, leak steam    525591 B gog    525591 B  units/urb0101/urb0101_albedo.dds
+    v3759    1398228 B file, leak steam    292734 B gog    292734 B  units/dra0202/dra0202_specteam.dds
+    v3759    5592532 B file, leak steam    266522 B gog    266522 B  units/urc1201/urc1201_specteam.dds
+    v3759    1398228 B file, leak steam    251803 B gog    251803 B  units/xra0305/xra0305_specteam.dds
+    v3759    5592532 B file, leak steam    165211 B gog    165211 B  units/urc1902/urc1902_specteam.dds
+    v3759    1398228 B file, leak steam    154094 B gog    154094 B  units/ura0203/ura0203_specteam.dds
+    v3759    5592532 B file, leak steam    115594 B gog    115594 B  units/xrb0104/xrb0104_specteam.dds
+    v3759    5592532 B file, leak steam    115594 B gog    115594 B  units/xrb0204/xrb0204_specteam.dds
+    v3759    5592532 B file, leak steam    115594 B gog    115594 B  units/xrb0304/xrb0304_specteam.dds
+    v3751    2097272 B file, leak steam    111185 B gog    111185 B  textures/environment/envcube_redrocks09a.dds
+    v3759    5592532 B file, leak steam    107085 B gog    107085 B  units/urb2303/urb2303_specteam.dds
+    v3751    2097272 B file, leak steam     96437 B gog     96437 B  textures/environment/envcube_scx1proto02.dds
+    v3751    2097272 B file, leak steam     96437 B gog     96437 B  textures/environment/skycube_scx1proto02.dds
+    v3759    5592532 B file, leak steam     94709 B gog     94709 B  units/xrc2201/xrc2201_specteam.dds
+    v3759    5592532 B file, leak steam     94531 B gog     94531 B  units/urc1401/urc1401_specteam.dds
+    v3694    1048704 B file, leak steam     82846 B gog     82846 B  units/ual0401/ual0401_albedo.dds
+
+modified contents that leak in only one edition: 15
+    v3615 steam 64 B gog 0 B lua/ui/lobby/lobbycomm.lua
+    v3626 steam 64 B gog 0 B lua/ui/lobby/lobbycomm.lua
+    v3626 steam 0 B gog 391 B lua/ui/lobby/restrictedunitsdata.lua
+    v3633 steam 0 B gog 292 B lua/ui/lobby/restrictedunitsdata.lua
+    v3636 steam 0 B gog 202 B lua/ui/lobby/restrictedunitsdata.lua
+    v3639 steam 0 B gog 138 B lua/ui/lobby/restrictedunitsdata.lua
+    v3641 steam 0 B gog 138 B lua/ui/lobby/restrictedunitsdata.lua
+    v3712 steam 193 B gog 0 B lua/ui/lobby/gamecreate.lua
+    v3712 steam 128 B gog 0 B lua/ui/lobby/gameselect.lua
+    v3721 steam 193 B gog 0 B lua/ui/lobby/gamecreate.lua
+    v3721 steam 128 B gog 0 B lua/ui/lobby/gameselect.lua
+    v3738 steam 128 B gog 0 B lua/ui/lobby/gameselect.lua
+    v3738 steam 0 B gog 138 B lua/ui/lobby/restrictedunitsdata.lua
+    v3745 steam 193 B gog 0 B lua/ui/lobby/gamecreate.lua
+    v3745 steam 128 B gog 0 B lua/ui/lobby/gameselect.lua
+wrote out/compliance.csv

@@ -1,4 +1,5 @@
 //! deltaforge-nx: measurement test field. See ../BiReUS/DESIGN-NEXT.md
+mod compliance;
 mod faf;
 mod inventory;
 mod manifest;
@@ -67,6 +68,25 @@ enum Cmd {
         #[arg(long, default_value_t = 19)]
         level: i32,
     },
+    /// Phase 3: compliance check (retail content found in FAF files / patch literals).
+    Compliance {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        /// Edition roots, same order as --baseline
+        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+        roots: Vec<PathBuf>,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        /// Window sampling divisor (power of two); smaller = finer, more memory
+        #[arg(long, default_value_t = 32)]
+        mdiv: u64,
+    },
     /// Build overlay-only manifests per version and measure zstd full/delta sizes.
     BuildManifests {
         #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
@@ -93,6 +113,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::DiffRetail { a, b, limit } => inventory::diff(&a, &b, limit),
         Cmd::Simulate { dir, files_csv, logical_csv, baseline, steam_root, out, level } => {
             simulate::run(&dir, &files_csv, &logical_csv, &baseline, &steam_root, &out, level)
+        }
+        Cmd::Compliance { dir, files_csv, logical_csv, baseline, roots, out, mdiv } => {
+            compliance::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &out, mdiv)
         }
         Cmd::BuildManifests { dir, files_csv, logical_csv, baseline, work, out, level } => {
             manifest::run(&dir, &files_csv, &logical_csv, &baseline, &work, &out, level)
