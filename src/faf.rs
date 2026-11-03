@@ -10,16 +10,16 @@ use std::path::Path;
 
 use crate::inventory::Entry;
 
-struct Row {
-    file_id: u32,
-    version: u32,
-    name: String,
-    md5: String,
+pub struct Row {
+    pub file_id: u32,
+    pub version: u32,
+    pub name: String,
+    pub md5: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-enum Class {
+pub enum Class {
     Identical = 0, // same path, same content as a baseline entry
     Copy = 1,      // content exists in baseline, but at another path
     Modified = 2,  // path exists in baseline, content differs
@@ -27,20 +27,21 @@ enum Class {
 }
 
 #[derive(Clone, Copy)]
-struct Item {
-    path: u32,
-    crc: u32,
-    size: u64,
-    class: Class,
+pub struct Item {
+    pub path: u32,
+    pub crc: u32,
+    pub size: u64,
+    pub class: Class,
+    pub zidx: u32,
 }
 
-struct Part {
-    on_disk: bool,
-    md5_ok: Option<bool>,
-    file_size: u64,
-    is_zip: bool,
-    names: Vec<(String, u32, u64)>, // lowercase path, crc, size
-    items: Vec<Item>,
+pub struct Part {
+    pub on_disk: bool,
+    pub md5_ok: Option<bool>,
+    pub file_size: u64,
+    pub is_zip: bool,
+    names: Vec<(String, u32, u64, u32)>, // lowercase path, crc, size, zip index
+    pub items: Vec<Item>,
 }
 
 fn read_rows(p: &Path) -> Result<Vec<Row>> {
@@ -103,7 +104,7 @@ fn load_part(dir: &Path, name: &str, want_md5: &str, check_md5: bool) -> Part {
                         continue;
                     }
                     let n = String::from_utf8_lossy(f.name_raw()).to_lowercase().replace('\\', "/");
-                    part.names.push((n, f.crc32(), f.size()));
+                    part.names.push((n, f.crc32(), f.size(), i as u32));
                 }
             }
         }
@@ -115,8 +116,15 @@ fn mb(b: u64) -> f64 {
     b as f64 / 1048576.0
 }
 
-pub fn scan(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], out: &Path, check_md5: bool) -> Result<()> {
-    std::fs::create_dir_all(out)?;
+pub struct Model {
+    pub rows: Vec<Row>,
+    pub logical: HashMap<u32, String>,
+    pub parts: Vec<Part>,
+    pub id_names: Vec<String>,
+    pub id_in_base: Vec<bool>,
+}
+
+pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], check_md5: bool) -> Result<Model> {
     let rows = read_rows(files_csv)?;
     let logical: HashMap<u32, String> = BufReader::new(File::open(logical_csv)?)
         .lines()
@@ -148,7 +156,7 @@ pub fn scan(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::
     let mut id_in_base: Vec<bool> = vec![];
     for part in parts.iter_mut() {
         let names = std::mem::take(&mut part.names);
-        for (n, crc, size) in names {
+        for (n, crc, size, zidx) in names {
             let id = *ids.entry(n.clone()).or_insert_with(|| {
                 id_in_base.push(base_path.contains_key(&n));
                 id_names.push(n.clone());
@@ -160,10 +168,16 @@ pub fn scan(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::
                 None if base_content.contains(&(crc, size)) && size > 0 => Class::Copy,
                 None => Class::New,
             };
-            part.items.push(Item { path: id, crc, size, class });
+            part.items.push(Item { path: id, crc, size, class, zidx });
         }
     }
 
+    Ok(Model { rows, logical, parts, id_names, id_in_base })
+}
+
+pub fn scan(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], out: &Path, check_md5: bool) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    let Model { rows, logical, parts, id_names, id_in_base } = build(dir, files_csv, logical_csv, baselines, check_md5)?;
     // --- integrity report
     let on_disk: HashSet<String> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let csv_names: HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
