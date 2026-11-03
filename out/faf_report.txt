@@ -1,0 +1,80 @@
+baseline: 23020 paths, 20706 distinct contents
+reading 2253 rows (md5 check: true) ...
+== integrity ==
+rows 2253; missing on disk 0; md5 mismatch 1; on disk but not in CSV 76
+  BADMD5 ForgedAlliance.3705.exe
+  UNLISTED ForgedAlliance.3635.exe
+  UNLISTED ForgedAlliance.3645.exe
+  UNLISTED ForgedAlliance.3647.exe
+  UNLISTED ForgedAlliance.3649.exe
+  UNLISTED ForgedAlliance.3671.exe
+  UNLISTED ForgedAlliance.3705.exeBROKEN
+  UNLISTED ForgedAlliance.exe
+  UNLISTED ForgedAlliance_2019-31-12_before-desync-fixes.exe
+  UNLISTED ForgedAlliance_2020-01-25_pre_3710.exe
+  UNLISTED ForgedAlliance_2022-05-15_pre_3737.exe
+  UNLISTED ForgedAlliance_2022-06-18_pre_3738.exe
+  UNLISTED ForgedAlliance_2022-08-20_pre_3741.exe
+  UNLISTED ForgedAlliance_2022-08-21_pre_3742.exe
+  UNLISTED ForgedAlliance_2022-11-12_pre_3747.exe
+  UNLISTED ForgedAlliance_2023-02-25_pre_3751.exe
+archive rows that failed to parse as zip: 2 ["faforever.3617.faf", "projectiles_3832.nx2"]
+
+== versions ==
+198 manifest-changing versions (1..3840); logical files: 19
+distinct paths ever: 14316; of which in retail baseline: 8226
+max overlay (modified+copy+new) 2274.9 MB at version 3818
+distinct (path,content) overlay entries ever, uncompressed: 2967 MB; distinct content blobs only: 2723 MB
+legacy files on disk: 51.7 GB
+
+== top 25 most frequently changing paths ==
+   165  lua/version.lua
+   111  lua/ui/lobby/changelogdata.lua
+    93  lua/sim/unit.lua  [retail path]
+    81  lua/ui/lobby/lobby.lua  [retail path]
+    65  loc/us/strings_db.lua  [retail path]
+    58  lua/aibrain.lua  [retail path]
+    57  lua/defaultunits.lua  [retail path]
+    56  units/uel0001/uel0001_unit.bp  [retail path]
+    54  units/xsl0001/xsl0001_unit.bp  [retail path]
+    50  lua/ui/help/tooltips.lua  [retail path]
+    50  units/ual0001/ual0001_unit.bp  [retail path]
+    50  units/url0001/url0001_unit.bp  [retail path]
+    47  lua/simcallbacks.lua  [retail path]
+    46  lua/simutils.lua  [retail path]
+    45  lua/ui/game/gamemain.lua  [retail path]
+    43  lua/system/blueprints.lua  [retail path]
+    42  lua/sim/defaultweapons.lua  [retail path]
+    41  units/xsl0301/xsl0301_unit.bp  [retail path]
+    41  lua/ui/lobby/changelog.lua
+    40  lua/ui/game/commandmode.lua  [retail path]
+    40  units/ual0301/ual0301_unit.bp  [retail path]
+    39  lua/shield.lua  [retail path]
+    39  lua/siminit.lua  [retail path]
+    39  lua/sim/projectile.lua  [retail path]
+    39  lua/ui/game/construction.lua  [retail path]
+paths that never changed after first appearance: 7117 of 14316
+
+== retroactive copies: retail-identical paths appearing after the first manifest ==
+19 versions affected
+  v3615: +105 paths, 1.1 MB
+  v3618: +104 paths, 2.1 MB
+  v3619: +7 paths, 0.1 MB
+  v3621: +6 paths, 0.1 MB
+  v3622: +26 paths, 0.1 MB
+  v3625: +2 paths, 0.1 MB
+  v3626: +224 paths, 80.9 MB
+  v3629: +6 paths, 0.2 MB
+  v3630: +4 paths, 0.0 MB
+  v3631: +1 paths, 0.0 MB
+  v3639: +18 paths, 0.4 MB
+  v3694: +8 paths, 0.9 MB
+  v3697: +1 paths, 0.1 MB
+  v3728: +4 paths, 4.2 MB
+  v3738: +27 paths, 4.9 MB
+  v3751: +34 paths, 12.9 MB
+  v3779: +3 paths, 0.1 MB
+  v3810: +1623 paths, 2.9 MB
+  v3836: +10 paths, 0.4 MB
+
+wrote out/faf_versions.csv, out/faf_change_freq.csv
