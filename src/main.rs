@@ -61,8 +61,12 @@ enum Cmd {
         /// Baseline inventories; the FIRST is the one patches are generated from
         #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
         baseline: Vec<PathBuf>,
-        #[arg(long, default_value = "/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance")]
-        steam_root: PathBuf,
+        /// Edition roots, same order as --baseline
+        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+        roots: Vec<PathBuf>,
+        /// Extra retail sources per content, from `compliance`
+        #[arg(long, default_value = "out/derived_sources.csv")]
+        derived: PathBuf,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
         #[arg(long, default_value_t = 19)]
@@ -86,6 +90,12 @@ enum Cmd {
         /// Window sampling divisor (power of two); smaller = finer, more memory
         #[arg(long, default_value_t = 32)]
         mdiv: u64,
+        /// Min leaked bytes for a file to be treated as derived
+        #[arg(long, default_value_t = 1024)]
+        min_cover: u64,
+        /// Min hit windows for a retail file to count as a source
+        #[arg(long, default_value_t = 8)]
+        min_windows: usize,
     },
     /// Build overlay-only manifests per version and measure zstd full/delta sizes.
     BuildManifests {
@@ -111,11 +121,11 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::ScanRetail { root, out } => inventory::scan(&root, &out),
         Cmd::DiffRetail { a, b, limit } => inventory::diff(&a, &b, limit),
-        Cmd::Simulate { dir, files_csv, logical_csv, baseline, steam_root, out, level } => {
-            simulate::run(&dir, &files_csv, &logical_csv, &baseline, &steam_root, &out, level)
+        Cmd::Simulate { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
+            simulate::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
         }
-        Cmd::Compliance { dir, files_csv, logical_csv, baseline, roots, out, mdiv } => {
-            compliance::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &out, mdiv)
+        Cmd::Compliance { dir, files_csv, logical_csv, baseline, roots, out, mdiv, min_cover, min_windows } => {
+            compliance::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &out, mdiv, min_cover, min_windows)
         }
         Cmd::BuildManifests { dir, files_csv, logical_csv, baseline, work, out, level } => {
             manifest::run(&dir, &files_csv, &logical_csv, &baseline, &work, &out, level)

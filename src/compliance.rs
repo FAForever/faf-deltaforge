@@ -97,7 +97,7 @@ fn source_set(ed: &Edition, path: &str, mask: u64) -> Result<HashSet<u64>> {
     Ok(s)
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64) -> Result<()> {
+pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64, min_cover: u64, min_windows: usize) -> Result<()> {
     let mask = mdiv - 1;
     // --- 1. index all distinct retail content (all editions)
     let mut items: HashMap<String, (usize, String, Option<String>)> = HashMap::new(); // hash -> (edition, file, entry)
@@ -114,27 +114,45 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         groups.entry((ed, file)).or_default().push(entry);
     }
     let groups: Vec<_> = groups.into_iter().collect();
+    // source id = one baseline entry or loose file (first edition that has the content)
+    let mut srcs: Vec<(usize, String, Option<String>)> = vec![];
+    let mut base_id: Vec<Vec<u32>> = vec![]; // per group, per entry
+    for ((ed, file), entries) in &groups {
+        let mut ids = vec![];
+        for e in entries {
+            ids.push(srcs.len() as u32);
+            srcs.push((*ed, file.clone(), e.clone()));
+        }
+        base_id.push(ids);
+    }
     eprintln!("indexing {} baseline files (window sampling 1/{mdiv}) ...", groups.len());
-    let parts: Vec<Vec<u64>> = groups
+    let parts: Vec<Vec<(u64, u32)>> = groups
         .par_iter()
-        .map(|((ed, file), entries)| -> Result<Vec<u64>> {
+        .zip(base_id.par_iter())
+        .map(|(((ed, file), entries), ids)| -> Result<Vec<(u64, u32)>> {
             let p = roots[*ed].join(file);
             let mut v = vec![];
             if entries.iter().all(|e| e.is_none()) {
-                windows(BufReader::new(File::open(&p)?), mask, &mut |_, m| v.push(m))?;
+                let id = ids[0];
+                windows(BufReader::new(File::open(&p)?), mask, &mut |_, m| v.push((m, id)))?;
             } else {
                 let mut z = zip::ZipArchive::new(BufReader::new(File::open(&p)?))?;
-                for e in entries.iter().flatten() {
-                    windows(open_entry(&mut z, e)?, mask, &mut |_, m| v.push(m))?;
+                for (e, id) in entries.iter().zip(ids) {
+                    if let Some(e) = e {
+                        windows(open_entry(&mut z, e)?, mask, &mut |_, m| v.push((m, *id)))?;
+                    }
                 }
             }
             Ok(v)
         })
         .collect::<Result<_>>()?;
-    let mut index: Vec<u64> = parts.into_iter().flatten().collect();
-    index.par_sort_unstable();
-    index.dedup();
-    eprintln!("index: {} sampled windows ({:.1} GB)", index.len(), index.len() as f64 * 8e-9);
+    let mut pairs: Vec<(u64, u32)> = parts.into_iter().flatten().collect();
+    pairs.par_sort_unstable();
+    pairs.dedup_by_key(|p| p.0);
+    let index: Vec<u64> = pairs.iter().map(|p| p.0).collect();
+    let index_src: Vec<u32> = pairs.iter().map(|p| p.1).collect();
+    drop(pairs);
+    eprintln!("index: {} sampled windows ({:.1} GB)", index.len(), index.len() as f64 * 12e-9);
 
     // --- 2. distinct overlay contents
     let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
@@ -156,6 +174,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         ver: u32,
         win: Vec<usize>,
         cov: Vec<u64>,
+        tally: Vec<(u32, usize)>, // source id, hit windows (all editions' own-source not subtracted)
     }
     let res: Vec<Res> = targets
         .par_iter()
@@ -163,11 +182,15 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
             let path = &id_names[it.path as usize];
             let mut z = zip::ZipArchive::new(BufReader::new(File::open(dir.join(&rows[*ri].name))?))?;
             let mut hits: Vec<(u64, u64)> = vec![];
+            let mut tally: HashMap<u32, usize> = HashMap::new();
             windows(z.by_index(it.zidx as usize)?, mask, &mut |p, m| {
-                if index.binary_search(&m).is_ok() {
+                if let Ok(i) = index.binary_search(&m) {
                     hits.push((p, m));
+                    *tally.entry(index_src[i]).or_default() += 1;
                 }
             })?;
+            let mut tally: Vec<(u32, usize)> = tally.into_iter().collect();
+            tally.sort_by_key(|t| (std::cmp::Reverse(t.1), t.0));
             let (mut win, mut cov) = (vec![], vec![]);
             for ed in &editions {
                 let src = if it.class == Class::Modified && !hits.is_empty() { source_set(ed, path, mask)? } else { HashSet::new() };
@@ -175,7 +198,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                 win.push(pos.len());
                 cov.push(covered(&pos));
             }
-            Ok(Res { item: *it, ver: *ver, win, cov })
+            Ok(Res { item: *it, ver: *ver, win, cov, tally })
         })
         .collect::<Result<_>>()?;
 
@@ -189,6 +212,25 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         }
     }
     drop(w);
+    // derived_sources.csv: contents that need retail sources (best 3 by hit windows)
+    let mut w = BufWriter::new(File::create(out.join("derived_sources.csv"))?);
+    writeln!(w, "path,crc,size,class,sources")?;
+    let (mut nd_new, mut nd_mod) = (0, 0);
+    for r in &res {
+        let path = &id_names[r.item.path as usize];
+        let own = |id: u32| srcs[id as usize].2.as_ref().map_or(false, |e| e.to_lowercase() == *path);
+        let extra: Vec<&(u32, usize)> = r.tally.iter().filter(|(id, n)| *n >= min_windows && !own(*id)).take(3).collect();
+        let cover = r.cov[0].max(r.cov[1]);
+        let derived_new = r.item.class == Class::New && cover >= min_cover && !extra.is_empty();
+        let extra_mod = r.item.class == Class::Modified && !extra.is_empty() && cover >= min_cover;
+        if derived_new || extra_mod {
+            if derived_new { nd_new += 1 } else { nd_mod += 1 }
+            let list: Vec<String> = extra.iter().map(|(id, n)| { let (ed, f, e) = &srcs[*id as usize]; format!("{ed}|{f}|{}|{n}", e.clone().unwrap_or_default()) }).collect();
+            writeln!(w, "{path},{:08x},{},{},{}", r.item.crc, r.item.size, cls(r.item.class), list.join(";"))?;
+        }
+    }
+    drop(w);
+    println!("reclassified as derived: {nd_new} new-path contents; {nd_mod} modified contents gain extra sources (min {min_windows} windows, >= {min_cover} B covered)");
     let mb = |b: u64| b as f64 / 1048576.0;
     for class in [Class::New, Class::Modified] {
         let rs: Vec<&Res> = res.iter().filter(|r| r.item.class == class).collect();

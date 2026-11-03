@@ -1,3 +1,4 @@
+reclassified as derived: 1239 new-path contents; 306 modified contents gain extra sources (min 8 windows, >= 1024 B covered)
 
 == new contents (10013 checked, 1824 MB) ==
   edition steam: leaking >=64B: 4386, >=1KB: 1249, >=64KB: 31; covered bytes (lower bound) 13.4 MB

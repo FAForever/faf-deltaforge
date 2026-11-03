@@ -65,9 +65,11 @@ struct Content {
     full: usize,
     base: Option<usize>, // None = no baseline source
     prev: Option<usize>, // patch from previous distinct content of the same path
+    derived: bool,
+    n_src: usize,
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], steam_root: &Path, out: &Path, level: i32) -> Result<()> {
+pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], roots: &[std::path::PathBuf], derived_csv: &Path, out: &Path, level: i32) -> Result<()> {
     let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
     let manifests = crate::manifest::resolve(&rows, &parts, &id_names);
 
@@ -82,13 +84,27 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
         }
     }
 
+    // extra retail sources from the compliance check: (path,crc,size) -> [(edition,file,entry)]
+    let mut extra: HashMap<(String, u32, u64), Vec<(usize, String, String)>> = HashMap::new();
+    if derived_csv.exists() {
+        for l in BufReader::new(File::open(derived_csv)?).lines().skip(1) {
+            let l = l?;
+            let c: Vec<&str> = l.splitn(5, ',').collect();
+            let srcs = c[4].split(';').filter_map(|x| {
+                let f: Vec<&str> = x.split('|').collect();
+                Some((f[0].parse().ok()?, f[1].to_string(), f[2].to_string()))
+            });
+            extra.insert((c[0].to_string(), u32::from_str_radix(c[1], 16)?, c[2].parse()?), srcs.collect());
+        }
+    }
+
     // distinct contents per path, in order of first appearance
     let mut per_path: HashMap<u32, Vec<Content>> = HashMap::new();
     for (mi, (_, items)) in manifests.iter().enumerate() {
         for (it, ri) in items {
             let list = per_path.entry(it.path).or_default();
             if !list.iter().any(|c| c.key == (it.crc, it.size)) {
-                list.push(Content { key: (it.crc, it.size), item: *it, part: *ri, first_idx: mi, full: 0, base: None, prev: None });
+                list.push(Content { key: (it.crc, it.size), item: *it, part: *ri, first_idx: mi, full: 0, base: None, prev: None, derived: matches!(it.class, Class::Copy | Class::Modified), n_src: 0 });
             }
         }
     }
@@ -104,12 +120,25 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
             for c in list.iter_mut() {
                 let bytes = read_zip_idx(&dir.join(&rows[c.part].name), c.item.zidx)?;
                 c.full = zpatch(&bytes, None, level)?;
+                let path = &id_names[*pid as usize];
+                let ex = extra.get(&(path.clone(), c.item.crc, c.item.size));
                 match c.item.class {
                     Class::Copy => c.base = Some(0), // pure reference to a baseline entry
-                    Class::Modified => {
-                        let (f, e) = &by_path[&id_names[*pid as usize]];
-                        let src = read_zip_entry(&steam_root.join(f), e)?;
+                    Class::Modified | Class::New if ex.is_some() || c.item.class == Class::Modified => {
+                        let mut src = vec![];
+                        if c.item.class == Class::Modified {
+                            let (f, e) = &by_path[path];
+                            src = read_zip_entry(&roots[0].join(f), e)?;
+                            c.n_src = 1;
+                        }
+                        for (ed, f, e) in ex.map(|v| v.as_slice()).unwrap_or(&[]) {
+                            let p = roots[*ed].join(f);
+                            let b = if e.is_empty() { std::fs::read(&p)? } else { read_zip_entry(&p, e)? };
+                            src.extend_from_slice(&b);
+                            c.n_src += 1;
+                        }
                         c.base = Some(zpatch(&bytes, Some(&src), level)?);
+                        c.derived = true;
                     }
                     _ => {}
                 }
@@ -130,23 +159,23 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
 
     // per-content CSV
     let mut w = BufWriter::new(File::create(out.join("patch_sizes.csv"))?);
-    writeln!(w, "path,class,size,full_zst,base_patch,prev_patch,first_version")?;
+    writeln!(w, "path,class,derived,sources,size,full_zst,base_patch,prev_patch,first_version")?;
     let mut all: Vec<&Content> = work.iter().flat_map(|(_, v)| v.iter()).collect();
     all.sort_by_key(|c| (c.first_idx, c.item.path));
     for c in &all {
         let cl = ["identical", "copy", "modified", "new"][c.item.class as usize];
-        writeln!(w, "{},{cl},{},{},{},{},{}", id_names[c.item.path as usize], c.item.size, c.full, c.base.map_or(String::new(), |x| x.to_string()), c.prev.map_or(String::new(), |x| x.to_string()), manifests[c.first_idx].0)?;
+        writeln!(w, "{},{cl},{},{},{},{},{},{},{}", id_names[c.item.path as usize], c.derived, c.n_src, c.item.size, c.full, c.base.map_or(String::new(), |x| x.to_string()), c.prev.map_or(String::new(), |x| x.to_string()), manifests[c.first_idx].0)?;
     }
     drop(w);
 
     // storage totals
     let mb = |b: usize| b as f64 / 1048576.0;
     let (mut raw, mut full_all, mut base_all, mut prev_all, mut best_all) = (0, 0, 0, 0, 0);
-    let mut by_class = [(0usize, 0usize, 0usize); 4]; // count, raw, best
+    let mut by_class = [(0usize, 0usize, 0usize); 5]; // count, raw, best
     for c in &all {
         raw += c.item.size as usize;
         full_all += c.full;
-        let derived = matches!(c.item.class, Class::Copy | Class::Modified);
+        let derived = c.derived;
         let best = match (derived, c.base, c.prev) {
             (true, Some(b), Some(p)) => b.min(p),
             (true, Some(b), None) => b,
@@ -156,7 +185,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
         base_all += if derived { c.base.unwrap_or(0) } else { c.full };
         prev_all += if derived { c.prev.or(c.base).unwrap_or(0) } else { c.full };
         best_all += best;
-        let k = &mut by_class[c.item.class as usize];
+        let k = &mut by_class[if c.derived && c.item.class == Class::New { 4 } else { c.item.class as usize }];
         k.0 += 1;
         k.1 += c.item.size as usize;
         k.2 += best;
@@ -165,7 +194,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
     println!("raw {:.0} MB | everything as full zstd (NOT allowed for derived) {:.0} MB", mb(raw), mb(full_all));
     println!("patches only from baseline (+full for new) {:.0} MB | cheapest of baseline/prev {:.0} MB", mb(base_all), mb(best_all));
     let _ = prev_all;
-    for (i, n) in ["identical", "copy", "modified", "new"].iter().enumerate().skip(1) {
+    for (i, n) in ["identical", "copy", "modified", "new", "new->derived"].iter().enumerate().skip(1) {
         let k = by_class[i];
         println!("  {n:9} {:6} contents, raw {:7.0} MB, best-patch/full {:7.0} MB", k.0, mb(k.1), mb(k.2));
     }
@@ -182,7 +211,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
                 continue;
             }
             let c = table[&(it.path, key)];
-            let derived = matches!(it.class, Class::Copy | Class::Modified);
+            let derived = c.derived;
             // patch from client's current content of this path, if that is the previous distinct content
             let prev_ok = have.map_or(false, |h| {
                 let l = &work.binary_search_by_key(&it.path, |(p, _)| *p).map(|i| &work[i].1).unwrap();
