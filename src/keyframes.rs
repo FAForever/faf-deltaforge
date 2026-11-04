@@ -219,6 +219,26 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
             name(*pol), fr(3700), fr(3750), fr(3781), fr(u32::MAX), mean(n - 40..n, 1), mean(n - 40..n, 10), mean(first + 10..n, 1), mean(first + 10..n, 10)
         );
     }
+    // age curves (policy 0 = baseline + previous-version patches; exe adds ~0.1-5 KB per build, ignored here)
+    let dates: HashMap<u32, String> = std::fs::read_to_string(out.join("version_dates.csv")).unwrap_or_default().lines().skip(1).filter_map(|l| { let (v, d) = l.split_once(',')?; Some((v.parse().ok()?, d.to_string())) }).collect();
+    let date_of = |mi: usize| -> String {
+        let v = manifests[mi].0;
+        (0..=60).filter_map(|d| dates.get(&(v + d))).next().cloned().unwrap_or_default()
+    };
+    let mut w = std::io::BufWriter::new(File::create(out.join("age_curve.csv"))?);
+    writeln!(w, "version,date,versions_behind,update_to_latest_mb,replay_from_latest_mb,fresh_install_mb")?;
+    let last = n - 1;
+    println!("\n== age curve: client holds version V; latest = {} ({}) ==", manifests[last].0, date_of(last));
+    println!("{:>7} {:>11} {:>8} | {:>12} {:>14} {:>12}", "V", "date", "behind", "update->latest", "replay of V", "fresh V");
+    let mut shown = vec![];
+    for mi in first..n {
+        let (up, rp, fr) = (mb(cost(0, Some(mi), last)), mb(cost(0, Some(last), mi)), mb(cost(0, None, mi)));
+        writeln!(w, "{},{},{},{up:.2},{rp:.2},{fr:.2}", manifests[mi].0, date_of(mi), last - mi)?;
+        if [1usize, 2, 3, 5, 10, 20, 30, 45, 60, 80, 100, 130].contains(&(last - mi)) { shown.push((mi, up, rp, fr)); }
+    }
+    for (mi, up, rp, fr) in shown {
+        println!("{:>7} {:>11} {:>8} | {:>12.1} {:>14.1} {:>12.1}", manifests[mi].0, date_of(mi), last - mi, up, rp, fr);
+    }
     println!("\n(prev/key recipes only usable by clients holding exactly that file; fresh = best of retail patch or keyframe 2-hop; 'all' = every version since 3626)");
     println!("errors: {}", errs.load(std::sync::atomic::Ordering::Relaxed));
     let _ = out;
