@@ -194,6 +194,28 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                         best = best.min(ps);
                     }
                 }
+                // graph path: chain of previous-version patches ai -> ... -> bi (no extra storage)
+                if ai < bi && !r.copy[ai] {
+                    let (mut sum, mut last, mut ok) = (0usize, ai, true);
+                    for j in ai + 1..=bi {
+                        if r.copy[j] {
+                            continue;
+                        }
+                        match r.recs[pi][j].prev {
+                            Some((p, ps)) if p == last => {
+                                sum += ps;
+                                last = j;
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        best = best.min(sum);
+                    }
+                }
                 if let Some((k, ks)) = rec.key {
                     if k == ai {
                         best = best.min(ks);
