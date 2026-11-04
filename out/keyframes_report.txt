@@ -1,0 +1,16 @@
+== server storage per policy (all recipes published) ==
+ policy    base MB    prev MB     key MB   total MB  keyframes
+   none        701         19          0        720          0
+  T=20%        701         19         10        731       5424
+  T=30%        701         19          1        721       3683
+  T=50%        701         19          0        720       1523
+
+== client download (MB) ==
+ policy | fresh3700 fresh3750 fresh3781 fresh3840 |  1b last40 10b last40 |     1b all    10b all
+   none |      69.2     100.2     408.5     466.5 |       6.49      49.80 |       3.91      29.14
+  T=20% |      69.2     100.2     408.5     466.5 |       6.49      49.79 |       3.91      29.12
+  T=30% |      69.2     100.2     408.5     466.5 |       6.49      49.80 |       3.91      29.13
+  T=50% |      69.2     100.2     408.5     466.5 |       6.49      49.80 |       3.91      29.14
+
+(prev/key recipes only usable by clients holding exactly that file; fresh = best of retail patch or keyframe 2-hop; 'all' = every version since 3626)
+errors: 0

@@ -15,7 +15,7 @@ fn wlog(n: usize) -> u32 {
     (usize::BITS - n.max(1 << 16).leading_zeros() + 1).clamp(17, 31)
 }
 
-fn zpatch(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<usize> {
+pub(crate) fn zpatch(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<usize> {
     let wl = wlog(src.len() + prefix.map_or(0, |p| p.len()));
     let level = if src.len() > (32 << 20) { level.min(9) } else { level };
     let mut c = CCtx::create();
@@ -41,7 +41,7 @@ fn zpatch(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<usize> {
     Ok(n)
 }
 
-fn read_zip_entry(p: &Path, entry: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_zip_entry(p: &Path, entry: &str) -> Result<Vec<u8>> {
     let mut z = zip::ZipArchive::new(BufReader::new(File::open(p)?))?;
     let mut f = z.by_name(entry)?;
     let mut v = Vec::with_capacity(f.size() as usize);
@@ -49,12 +49,31 @@ fn read_zip_entry(p: &Path, entry: &str) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-fn read_zip_idx(p: &Path, idx: u32) -> Result<Vec<u8>> {
+pub(crate) fn read_zip_idx(p: &Path, idx: u32) -> Result<Vec<u8>> {
     let mut z = zip::ZipArchive::new(BufReader::new(File::open(p)?))?;
     let mut f = z.by_index(idx as usize)?;
     let mut v = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut v)?;
     Ok(v)
+}
+
+pub(crate) type Extra = HashMap<(String, u32, u64), Vec<(usize, String, String)>>;
+
+pub(crate) fn load_extra(derived_csv: &Path) -> Result<Extra> {
+    let mut extra: Extra = HashMap::new();
+    if derived_csv.exists() {
+        for l in BufReader::new(File::open(derived_csv)?).lines().skip(1) {
+            let l = l?;
+            let c: Vec<&str> = l.splitn(5, ',').collect();
+            let srcs = c[4].split(';').filter_map(|x| {
+                let f: Vec<&str> = x.split('|').collect();
+                Some((f[0].parse().ok()?, f[1].to_string(), f[2].to_string()))
+            });
+            extra.insert((c[0].to_string(), u32::from_str_radix(c[1], 16)?, c[2].parse()?), srcs.collect());
+        }
+    }
+
+    Ok(extra)
 }
 
 struct Content {
@@ -85,18 +104,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
     }
 
     // extra retail sources from the compliance check: (path,crc,size) -> [(edition,file,entry)]
-    let mut extra: HashMap<(String, u32, u64), Vec<(usize, String, String)>> = HashMap::new();
-    if derived_csv.exists() {
-        for l in BufReader::new(File::open(derived_csv)?).lines().skip(1) {
-            let l = l?;
-            let c: Vec<&str> = l.splitn(5, ',').collect();
-            let srcs = c[4].split(';').filter_map(|x| {
-                let f: Vec<&str> = x.split('|').collect();
-                Some((f[0].parse().ok()?, f[1].to_string(), f[2].to_string()))
-            });
-            extra.insert((c[0].to_string(), u32::from_str_radix(c[1], 16)?, c[2].parse()?), srcs.collect());
-        }
-    }
+    let extra = load_extra(derived_csv)?;
 
     // distinct contents per path, in order of first appearance
     let mut per_path: HashMap<u32, Vec<Content>> = HashMap::new();

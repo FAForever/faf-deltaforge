@@ -1,0 +1,227 @@
+//! Phase 3: keyframe simulation. Per path, each new content gets recipes: baseline patch
+//! (retail sources only), patch from the previous content, patch from the current keyframe.
+//! A content becomes the new keyframe when its keyframe patch exceeds T x file size.
+//! Patches of derived files keep their retail sources in the dictionary, so they never leak
+//! more retail bytes than the baseline patch does.
+use anyhow::Result;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use crate::faf::{build, Class, Item, Model};
+use crate::inventory::Entry;
+use crate::simulate::{load_extra, read_zip_entry, read_zip_idx, zpatch};
+
+#[derive(Clone, Default)]
+struct Rec {
+    base: usize,                  // from retail sources only (= full zstd for FAF-authored)
+    prev: Option<(usize, usize)>, // (chain idx, patch size)
+    key: Option<(usize, usize)>,  // from current keyframe, if different from prev
+    is_key: bool,
+}
+
+struct PathRes {
+    keys: Vec<(u32, u64)>,
+    size: Vec<usize>,
+    copy: Vec<bool>,
+    recs: Vec<Vec<Rec>>, // per policy
+}
+
+const POLICIES: [Option<f64>; 4] = [None, Some(0.2), Some(0.3), Some(0.5)];
+
+pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, out: &Path, level: i32) -> Result<()> {
+    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
+    let manifests = crate::manifest::resolve(&rows, &parts, &id_names);
+    let extra = load_extra(derived_csv)?;
+    let mut by_path: HashMap<String, (String, String)> = HashMap::new();
+    for l in BufReader::new(File::open(&baselines[0])?).lines() {
+        let e: Entry = serde_json::from_str(&l?)?;
+        if let Some(en) = &e.entry {
+            by_path.entry(en.to_lowercase()).or_insert((e.file.clone(), en.clone()));
+        }
+    }
+
+    let mut chains: HashMap<u32, Vec<(Item, usize)>> = HashMap::new();
+    for (_, items) in &manifests {
+        for (it, ri) in items {
+            let l = chains.entry(it.path).or_default();
+            if !l.iter().any(|(x, _)| (x.crc, x.size) == (it.crc, it.size)) {
+                l.push((*it, *ri));
+            }
+        }
+    }
+    let mut work: Vec<(u32, Vec<(Item, usize)>)> = chains.into_iter().collect();
+    work.sort_by_key(|(p, _)| *p);
+    eprintln!("{} paths; computing recipes for {} policies (level {level}) ...", work.len(), POLICIES.len());
+
+    let errs = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(u32, PathRes)> = work
+        .par_iter()
+        .filter_map(|(pid, chain)| {
+            let r: Result<PathRes> = (|| {
+                let path = &id_names[*pid as usize];
+                let n = chain.len();
+                let mut bytes: Vec<Vec<u8>> = vec![];
+                let mut dict: Vec<Vec<u8>> = vec![];
+                let mut copy = vec![];
+                for (it, ri) in chain {
+                    copy.push(it.class == Class::Copy);
+                    if it.class == Class::Copy {
+                        bytes.push(vec![]);
+                        dict.push(vec![]);
+                        continue;
+                    }
+                    bytes.push(read_zip_idx(&dir.join(&rows[*ri].name), it.zidx)?);
+                    let mut d = vec![];
+                    if it.class == Class::Modified {
+                        let (f, e) = &by_path[path];
+                        d = read_zip_entry(&roots[0].join(f), e)?;
+                    }
+                    for (ed, f, e) in extra.get(&(path.clone(), it.crc, it.size)).map(|v| v.as_slice()).unwrap_or(&[]) {
+                        let p = roots[*ed].join(f);
+                        d.extend(if e.is_empty() { std::fs::read(&p)? } else { read_zip_entry(&p, e)? });
+                    }
+                    dict.push(d);
+                }
+                let mut memo: HashMap<(Option<usize>, usize), usize> = HashMap::new();
+                let mut patch = |from: Option<usize>, to: usize| -> Result<usize> {
+                    if let Some(&v) = memo.get(&(from, to)) {
+                        return Ok(v);
+                    }
+                    let mut prefix = dict[to].clone();
+                    if let Some(f) = from {
+                        prefix.extend_from_slice(&bytes[f]);
+                    }
+                    let v = zpatch(&bytes[to], if prefix.is_empty() { None } else { Some(&prefix) }, level)?;
+                    memo.insert((from, to), v);
+                    Ok(v)
+                };
+                let mut recs_all = vec![];
+                for pol in POLICIES {
+                    let mut recs = vec![Rec::default(); n];
+                    let (mut prev, mut key): (Option<usize>, Option<usize>) = (None, None);
+                    for i in 0..n {
+                        if copy[i] {
+                            continue;
+                        }
+                        let base = patch(None, i)?;
+                        let pv = match prev {
+                            Some(p) => Some((p, patch(Some(p), i)?)),
+                            None => None,
+                        };
+                        let kv = match key {
+                            Some(k) if Some(k) != prev => Some((k, patch(Some(k), i)?)),
+                            _ => None,
+                        };
+                        let mut is_key = false;
+                        if let Some(t) = pol {
+                            let kp = match key {
+                                None => base,
+                                Some(k) if Some(k) == prev => pv.unwrap().1,
+                                Some(_) => kv.unwrap().1,
+                            };
+                            if kp as f64 > t * chain[i].0.size as f64 {
+                                key = Some(i);
+                                is_key = true;
+                            }
+                        }
+                        recs[i] = Rec { base, prev: pv, key: kv, is_key };
+                        prev = Some(i);
+                    }
+                    recs_all.push(recs);
+                }
+                Ok(PathRes { keys: chain.iter().map(|(i, _)| (i.crc, i.size)).collect(), size: chain.iter().map(|(i, _)| i.size as usize).collect(), copy, recs: recs_all })
+            })();
+            match r {
+                Ok(v) => Some((*pid, v)),
+                Err(e) => {
+                    errs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("error {}: {e:#}", id_names[*pid as usize]);
+                    None
+                }
+            }
+        })
+        .collect();
+    let res: HashMap<u32, PathRes> = results.into_iter().collect();
+
+    let mb = |b: usize| b as f64 / 1048576.0;
+    let idx_of: Vec<HashMap<u32, (u32, u64)>> = manifests.iter().map(|(_, it)| it.iter().map(|(i, _)| (i.path, (i.crc, i.size))).collect()).collect();
+    let name = |p: Option<f64>| p.map_or("none".to_string(), |t| format!("T={:.0}%", t * 100.0));
+
+    println!("== server storage per policy (all recipes published) ==");
+    println!("{:>7} {:>10} {:>10} {:>10} {:>10} {:>10}", "policy", "base MB", "prev MB", "key MB", "total MB", "keyframes");
+    for (pi, pol) in POLICIES.iter().enumerate() {
+        let (mut b, mut p, mut k, mut nk) = (0, 0, 0, 0);
+        for r in res.values() {
+            for (i, rec) in r.recs[pi].iter().enumerate() {
+                if r.copy[i] {
+                    continue;
+                }
+                b += rec.base;
+                p += rec.prev.map_or(0, |x| x.1);
+                k += rec.key.map_or(0, |x| x.1);
+                nk += rec.is_key as usize;
+            }
+        }
+        println!("{:>7} {:>10.0} {:>10.0} {:>10.0} {:>10.0} {:>10}", name(*pol), mb(b), mb(p), mb(k), mb(b + p + k), nk);
+    }
+
+    // download cost of A -> B (A=None: fresh) under policy pi
+    let cost = |pi: usize, a: Option<usize>, b: usize| -> usize {
+        let mut dl = 0usize;
+        for (it, _) in &manifests[b].1 {
+            let key = (it.crc, it.size);
+            let have = a.and_then(|a| idx_of[a].get(&it.path).copied());
+            if have == Some(key) {
+                continue;
+            }
+            let r = &res[&it.path];
+            let bi = r.keys.iter().position(|k| *k == key).unwrap();
+            if r.copy[bi] {
+                continue;
+            }
+            let rec = &r.recs[pi][bi];
+            let mut best = rec.base;
+            if let Some((k, ks)) = rec.key {
+                best = best.min(r.recs[pi][k].base + ks); // 2 hops: keyframe via retail/full, then patch
+            }
+            if let Some(h) = have {
+                let ai = r.keys.iter().position(|k| *k == h).unwrap();
+                if let Some((p, ps)) = rec.prev {
+                    if p == ai {
+                        best = best.min(ps);
+                    }
+                }
+                if let Some((k, ks)) = rec.key {
+                    if k == ai {
+                        best = best.min(ks);
+                    }
+                }
+            }
+            dl += best;
+        }
+        dl
+    };
+    let n = manifests.len();
+    let first = manifests.iter().position(|(v, _)| *v >= 3626).unwrap();
+    println!("\n== client download (MB) ==");
+    println!("{:>7} | {:>9} {:>9} {:>9} {:>9} | {:>10} {:>10} | {:>10} {:>10}", "policy", "fresh3700", "fresh3750", "fresh3781", "fresh3840", "1b last40", "10b last40", "1b all", "10b all");
+    for (pi, pol) in POLICIES.iter().enumerate() {
+        let fr = |t: u32| mb(cost(pi, None, manifests.iter().rposition(|(v, _)| *v <= t).unwrap()));
+        let mean = |range: std::ops::Range<usize>, back: usize| {
+            let v: Vec<usize> = range.map(|b| cost(pi, Some(b - back), b)).collect();
+            mb(v.iter().sum::<usize>()) / v.len() as f64
+        };
+        println!(
+            "{:>7} | {:>9.1} {:>9.1} {:>9.1} {:>9.1} | {:>10.2} {:>10.2} | {:>10.2} {:>10.2}",
+            name(*pol), fr(3700), fr(3750), fr(3781), fr(u32::MAX), mean(n - 40..n, 1), mean(n - 40..n, 10), mean(first + 10..n, 1), mean(first + 10..n, 10)
+        );
+    }
+    println!("\n(prev/key recipes only usable by clients holding exactly that file; fresh = best of retail patch or keyframe 2-hop; 'all' = every version since 3626)");
+    println!("errors: {}", errs.load(std::sync::atomic::Ordering::Relaxed));
+    let _ = out;
+    let _ = std::io::stdout().flush();
+    Ok(())
+}

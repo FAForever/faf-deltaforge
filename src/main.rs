@@ -2,6 +2,7 @@
 mod compliance;
 mod faf;
 mod inventory;
+mod keyframes;
 mod manifest;
 mod simulate;
 
@@ -72,6 +73,25 @@ enum Cmd {
         #[arg(long, default_value_t = 19)]
         level: i32,
     },
+    /// Phase 3: keyframe policies (none / 20 / 30 / 50 %): storage and download sizes.
+    Keyframes {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+        roots: Vec<PathBuf>,
+        #[arg(long, default_value = "out/derived_sources.csv")]
+        derived: PathBuf,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 19)]
+        level: i32,
+    },
     /// Phase 3: compliance check (retail content found in FAF files / patch literals).
     Compliance {
         #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
@@ -123,6 +143,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::DiffRetail { a, b, limit } => inventory::diff(&a, &b, limit),
         Cmd::Simulate { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
             simulate::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
+        }
+        Cmd::Keyframes { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
+            keyframes::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
         }
         Cmd::Compliance { dir, files_csv, logical_csv, baseline, roots, out, mdiv, min_cover, min_windows } => {
             compliance::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &out, mdiv, min_cover, min_windows)
