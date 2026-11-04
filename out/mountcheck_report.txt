@@ -1,0 +1,6 @@
+v3700: unmounted ["faforever.faf"]; paths only in unmounted parts: 238, of which non-identical 9.8 MB; engine-vs-fileId winner content differs: 0
+v3818: unmounted ["faforever.faf", "modules.nx2", "schook.nx2"]; paths only in unmounted parts: 287, of which non-identical 10.8 MB; engine-vs-fileId winner content differs: 0
+v3840: unmounted ["faforever.faf", "modules.nx2", "schook.nx2"]; paths only in unmounted parts: 287, of which non-identical 10.8 MB; engine-vs-fileId winner content differs: 0
+versions 198; versions where engine-order winner has different content than highest-fileId winner: 0; max paths 0, max 0.0 MB
+conflicting pairs (engine winner part vs old-rule winner part), summed over versions:
+paths present only in unmounted parts (summed over versions), by part: [("faforever.faf", 50381), ("modules.nx2", 1386), ("schook.nx2", 664)]

@@ -27,6 +27,7 @@ struct PathRes {
     size: Vec<usize>,
     copy: Vec<bool>,
     recs: Vec<Vec<Rec>>, // per policy
+    rev: Vec<Option<usize>>, // patch of content j from the next non-copy content (reverse hop)
 }
 
 const POLICIES: [Option<f64>; 4] = [None, Some(0.2), Some(0.3), Some(0.5)];
@@ -132,7 +133,18 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                     }
                     recs_all.push(recs);
                 }
-                Ok(PathRes { keys: chain.iter().map(|(i, _)| (i.crc, i.size)).collect(), size: chain.iter().map(|(i, _)| i.size as usize).collect(), copy, recs: recs_all })
+                let mut rev = vec![None; n];
+                let mut next: Option<usize> = None;
+                for j in (0..n).rev() {
+                    if copy[j] {
+                        continue;
+                    }
+                    if let Some(x) = next {
+                        rev[j] = Some(patch(Some(x), j)?);
+                    }
+                    next = Some(j);
+                }
+                Ok(PathRes { rev, keys: chain.iter().map(|(i, _)| (i.crc, i.size)).collect(), size: chain.iter().map(|(i, _)| i.size as usize).collect(), copy, recs: recs_all })
             })();
             match r {
                 Ok(v) => Some((*pid, v)),
@@ -168,7 +180,10 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         println!("{:>7} {:>10.0} {:>10.0} {:>10.0} {:>10.0} {:>10}", name(*pol), mb(b), mb(p), mb(k), mb(b + p + k), nk);
     }
 
+    println!("reverse-hop patches (extra storage, all paths): {:.0} MB", mb(res.values().map(|r| r.rev.iter().flatten().sum::<usize>()).sum()));
+
     // download cost of A -> B (A=None: fresh) under policy pi
+    let reverse_off = std::env::var("NO_REVERSE").is_ok();
     let cost = |pi: usize, a: Option<usize>, b: usize| -> usize {
         let mut dl = 0usize;
         for (it, _) in &manifests[b].1 {
@@ -192,6 +207,26 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                 if let Some((p, ps)) = rec.prev {
                     if p == ai {
                         best = best.min(ps);
+                    }
+                }
+                // reverse chain (client holds a newer content than the target): hops ai -> prev -> ... -> bi
+                if ai > bi && !r.copy[ai] && !r.copy[bi] {
+                    let mut sum = 0usize;
+                    let mut ok = true;
+                    for j in bi..ai {
+                        if r.copy[j] {
+                            continue;
+                        }
+                        match r.rev[j] {
+                            Some(x) => sum += x,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && !reverse_off {
+                        best = best.min(sum);
                     }
                 }
                 // graph path: chain of previous-version patches ai -> ... -> bi (no extra storage)

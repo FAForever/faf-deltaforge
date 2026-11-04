@@ -262,9 +262,35 @@ position: a patch with excerpts is not the whole copyrighted work. Policy: the c
 most ~391 B, only the exe anchors use the exception. Needs sign-off by FAF counsel before
 release. Option kept open: drop legacy exes and run old replays on the newest exe.
 
-**Still open.** Mount order for ~600 cross-part path conflicts (check `init_faf*.lua`);
-overlay patches against the GOG baseline; compliance check on actual patch literals;
-reverse patches for replays; HDiffPatch comparison; DDS compression of the new textures.
+**Mount order (checked against init_faf*.lua).** Engine: FAF parts mounted first, sorted by
+name (effects, env, etc, loc, lua, meshes, modules, projectiles, schook, textures, units), first
+mounted wins, only whitelisted parts are mounted. No path conflict between mounted parts has
+different content, so the highest-fileId rule gives the same result. The ~600 "conflicts" per
+version were all against stale `faforever.faf` (v3634, never mounted). Parts never mounted in
+newer versions (`faforever.faf` always, `modules.nx2` and `schook.nx2` from ~3750) contribute
+paths the game never sees: 287 paths / 10.8 MB non-identical at 3840 (max 20.6 MB). Drop them
+from manifests. `out/mountcheck.csv`. Retail `lua.scd`, `moholua.scd`, `mohodata.scd`,
+`schook.scd` are no longer mounted either (content embedded in `lua.nx2`): the client's generated
+tree must provide the identical entries of those parts itself (copy/link from retail) and must not
+expose retail-only files FAF dropped (design item 4.11-2, not yet quantified).
+
+**GOG baseline.** Only 139 distinct overlay contents use one of the 6 edition-specific UI files
+as a source; patches total 3.05 MB for both editions (max difference 227 B). Overlay patching is
+edition-neutral. `out/editiondiff_report.txt`.
+
+**Reverse patches for replays.** One patch per consecutive content pair, from the newer to the
+older (11 MB extra storage). Replay of an old version from a current client: 15 -> 11 MB
+(1 year back: 12.5 -> 9 MB). `out/keyframes_report.txt`.
+
+**Compliance on final dictionaries.** Residual retail bytes after subtracting each content's
+dictionary (same-path source + derived extra sources), window-level lower bound:
+67 MB naive -> 2.4 MB over all 36k contents, 1.3 MB / 2,539 contents in the latest manifest; only
+3 files above 64 KB (max 236 KB, one DDS). Not yet the literals of real patches: zstd does not
+expose its sequences, so exact literals need a bsdiff stream parse or zstd sequence API.
+`out/final_leak_report.txt`.
+
+**Still open.** Exact patch literals; HDiffPatch comparison; DDS compression of the new
+textures; retail-only files the engine no longer mounts (hiding).
 
 ## 5. Test field (Rust)
 

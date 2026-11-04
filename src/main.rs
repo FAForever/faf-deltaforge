@@ -1,11 +1,14 @@
 //! deltaforge-nx: measurement test field. See ../BiReUS/DESIGN-NEXT.md
 mod compliance;
+mod editiondiff;
 mod exe;
 mod exeleak;
 mod faf;
+mod finalcheck;
 mod inventory;
 mod keyframes;
 mod manifest;
+mod mountcheck;
 mod simulate;
 
 use clap::{Parser, Subcommand};
@@ -72,6 +75,55 @@ enum Cmd {
         derived: PathBuf,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
+        #[arg(long, default_value_t = 19)]
+        level: i32,
+    },
+    /// Mount-order check: engine order (first mounted wins, whitelist) vs highest-fileId-wins.
+    MountCheck {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+    },
+    /// Final compliance check against final dictionaries (same-path source + derived extra sources).
+    FinalCheck {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+        roots: Vec<PathBuf>,
+        #[arg(long, default_value = "out/derived_sources.csv")]
+        derived: PathBuf,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 32)]
+        mdiv: u64,
+    },
+    /// Overlay patches against the GOG baseline vs the Steam baseline.
+    EditionDiff {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+        roots: Vec<PathBuf>,
+        #[arg(long, default_value = "out/derived_sources.csv")]
+        derived: PathBuf,
         #[arg(long, default_value_t = 19)]
         level: i32,
     },
@@ -179,6 +231,9 @@ fn main() -> anyhow::Result<()> {
             simulate::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
         }
         Cmd::ExeLeak { dir, files_csv, baseline, roots, out, mdiv } => exeleak::run(&dir, &files_csv, &baseline, &roots, &out, mdiv),
+        Cmd::MountCheck { dir, files_csv, logical_csv, baseline, out } => mountcheck::run(&dir, &files_csv, &logical_csv, &baseline, &out),
+        Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
+        Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
         Cmd::Exe { dir, files_csv, baseline, roots, out, level, mdiv } => exe::run(&dir, &files_csv, &baseline, &roots, &out, level, mdiv),
         Cmd::Keyframes { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
             keyframes::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)

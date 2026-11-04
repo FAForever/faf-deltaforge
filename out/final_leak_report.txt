@@ -1,0 +1,40 @@
+residual leak against final dictionaries (lower bound, 1/32 window sampling)
+
+== new, FAF-authored (no sources): 8774 contents, 1602 MB ==
+  naive (any retail hit, no dictionary): >=64B 3147, >=1KB 10, 0.5 MB
+  residual steam: >=64B 3147, >=1KB 10, >=64KB 0, total 0.54 MB, max 2051 B
+  residual gog: >=64B 3147, >=1KB 10, >=64KB 0, total 0.54 MB, max 2051 B
+
+== new, derived (extra sources): 1239 contents, 222 MB ==
+  naive (any retail hit, no dictionary): >=64B 1239, >=1KB 1239, 12.9 MB
+  residual steam: >=64B 646, >=1KB 171, >=64KB 0, total 0.65 MB, max 23973 B
+  residual gog: >=64B 644, >=1KB 171, >=64KB 0, total 0.65 MB, max 23973 B
+
+== modified: 26379 contents, 1008 MB ==
+  naive (any retail hit, no dictionary): >=64B 10910, >=1KB 3557, 54.2 MB
+  residual steam: >=64B 2167, >=1KB 95, >=64KB 2, total 1.22 MB, max 235717 B
+  residual gog: >=64B 2164, >=1KB 77, >=64KB 1, total 1.02 MB, max 235717 B
+
+largest residuals:
+  v3751    5592560 B file, steam   235717 B gog   235717 B  derived=true units/urb0101/urb0101_albedo.dds
+  v3759    5592532 B file, steam   103409 B gog      513 B  derived=true units/urb2303/urb2303_specteam.dds
+  v3759    5592532 B file, steam    58605 B gog    58605 B  derived=true units/urc1201/urc1201_specteam.dds
+  v3759    5592532 B file, steam    53048 B gog     9972 B  derived=true units/url0401/url0401_specteam.dds
+  v3694    1048704 B file, steam    45503 B gog    45503 B  derived=true units/ual0401/ual0401_albedo.dds
+  v3751    2097272 B file, steam    29513 B gog    29513 B  derived=true textures/environment/envcube_scx1proto02.dds
+  v3751    2097272 B file, steam    29513 B gog    29513 B  derived=true textures/environment/skycube_scx1proto02.dds
+  v3692   10942964 B file, steam    23973 B gog    23973 B  derived=true textures/ui/common/background/faction/faction-background-paint_random_bmp.dds
+  v3751    1398256 B file, steam    22233 B gog    22233 B  derived=true units/urb0101/urb0101_normalsts.dds
+  v3633    1398256 B file, steam    20965 B gog    20965 B  derived=true units/dalk003/dalk003_specteam.dds
+  v3712    2904218 B file, steam    17029 B gog    17029 B  derived=true meshes/game/map-border_squ_cybran_lod0.scm
+  v3759    5592532 B file, steam    15541 B gog    14013 B  derived=true units/xrc2201/xrc2201_specteam.dds
+  v3759    5592532 B file, steam    14312 B gog    14312 B  derived=true units/urc1902/urc1902_specteam.dds
+  v3692   10942964 B file, steam    13859 B gog    13859 B  derived=true textures/ui/common/background/faction/faction-background-paint_aeon_bmp.dds
+  v3633     699192 B file, steam    13592 B gog    13592 B  derived=true units/drlk001/drlk001_albedo.dds
+  v3692   10942964 B file, steam    13304 B gog    13304 B  derived=true textures/ui/common/background/faction/faction-background-paint_seraphim_bmp.dds
+  v3692   10942964 B file, steam    12840 B gog    12840 B  derived=true textures/ui/common/background/faction/faction-background-paint_cybran_bmp.dds
+  v3712    3412810 B file, steam    12746 B gog    12746 B  derived=true meshes/game/map-border_hor_uef_lod0.scm
+  v3712    3436714 B file, steam    12140 B gog    12140 B  derived=true meshes/game/map-border_hor_cybran_lod0.scm
+  v3759    5592532 B file, steam    10209 B gog      897 B  derived=true units/urc1301/urc1301_specteam.dds
+
+latest manifest (3840): 2539 contents with residual >= 64 B, 1.32 MB total

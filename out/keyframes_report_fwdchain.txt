@@ -1,0 +1,31 @@
+== server storage per policy (all recipes published) ==
+ policy    base MB    prev MB     key MB   total MB  keyframes
+   none        701         19          0        720          0
+  T=20%        701         19         10        731       5424
+  T=30%        701         19          1        721       3683
+  T=50%        701         19          0        720       1523
+
+== client download (MB) ==
+ policy | fresh3700 fresh3750 fresh3781 fresh3840 |  1b last40 10b last40 |     1b all    10b all
+   none |      69.2     100.2     408.5     466.5 |       6.49      49.19 |       3.91      28.36
+  T=20% |      69.2     100.2     408.5     466.5 |       6.49      49.19 |       3.91      28.36
+  T=30% |      69.2     100.2     408.5     466.5 |       6.49      49.19 |       3.91      28.36
+  T=50% |      69.2     100.2     408.5     466.5 |       6.49      49.19 |       3.91      28.36
+
+== age curve: client holds version V; latest = 3840 (2026-10-20) ==
+      V        date   behind | update->latest    replay of V      fresh V
+   3689  2017-10-01      130 |        451.2            5.2         19.0
+   3720  2021-05-14      100 |        398.4            5.3         71.4
+   3740  2022-06-23       80 |        371.5            5.7         98.6
+   3761  2023-06-27       60 |        293.2           14.9        184.4
+   3776  2023-11-30       45 |        265.8           15.0        211.6
+   3810  2024-07-07       30 |         65.5           14.8        411.7
+   3820  2025-04-01       20 |         63.6           13.7        412.5
+   3830  2026-02-14       10 |         12.4           12.5        463.0
+   3835  2026-04-07        5 |         12.3           12.3        463.1
+   3837  2026-08-14        3 |          0.0            1.5        466.4
+   3838  2026-08-23        2 |          0.0            1.4        466.4
+   3839  2026-08-28        1 |          0.0            0.0        466.5
+
+(prev/key recipes only usable by clients holding exactly that file; fresh = best of retail patch or keyframe 2-hop; 'all' = every version since 3626)
+errors: 0

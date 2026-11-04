@@ -1,0 +1,13 @@
+baseline: 23020 paths, 20706 distinct contents
+reading 2253 rows (md5 check: false) ...
+139 distinct contents use one of the 6 edition-specific files as a source
+sum of patches: steam 3.05 MB, gog 3.05 MB (full zstd without sources 4.17 MB)
+gog patch larger than steam patch by >64 B in 3 of 139 contents; max difference 227 B
+  v3712    37162 B  steam    1444 gog    1217  lua/ui/lobby/gameselect.lua
+  v3721    36718 B  steam    1565 gog    1368  lua/ui/lobby/gameselect.lua
+  v3738    36852 B  steam    1656 gog    1477  lua/ui/lobby/gameselect.lua
+  v3745    36851 B  steam    1772 gog    1601  lua/ui/lobby/gameselect.lua
+  v3712     7902 B  steam     520 gog     381  lua/ui/lobby/gamecreate.lua
+  v3625   214859 B  steam   16405 gog   16267  lua/ui/lobby/lobby.lua
+  v3721     7862 B  steam     520 gog     388  lua/ui/lobby/gamecreate.lua
+  v3745     7864 B  steam     565 gog     433  lua/ui/lobby/gamecreate.lua
