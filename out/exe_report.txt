@@ -1,0 +1,23 @@
+== 195 FAF exe builds (md5-valid), retail exes: steam 13.2 MB, gog 12.4 MB ==
+       size per build (KB)       min    median       max    sum (MB)
+                 full zstd      3649      3656      3666       696.2
+ zstd patch from steam exe      3411      3417      3426       650.7
+   zstd patch from gog exe      3017      3024      3037       575.8
+     bsdiff from steam exe       659       665       688       127.4
+       bsdiff from gog exe       561       566       589       108.4
+zstd patch from prev build         3         4        21         1.0
+    bsdiff from prev build         0         0        10         0.1
+
+builds whose patch from <edition> exe would carry retail bytes the source lacks:
+  steam: >=64B 195 / >=1KB 195 / >=64KB 195 of 195; max 184.8 KB, mean 181.9 KB
+  gog: >=64B 195 / >=1KB 195 / >=64KB 195 of 195; max 322.0 KB, mean 321.2 KB
+  largest gog leak comes from: 0:bin/SupremeCommander.exe (8952 windows)
+
+== future model: FAF-authored exe, zstd level 9; keyframes vs plain previous-patch ==
+ policy  keyframes  1 behind KB 10 behind KB     fresh KB
+   none          0            5           51         3656
+  T=20%          1            5           50         3656
+  T=30%          1            5           50         3656
+  T=50%          0            5           51         3656
+(1/10 behind: best of full, summed prev-patch chain, keyframe patch; means over all builds)
+wrote out/exe_sizes.csv

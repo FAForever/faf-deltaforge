@@ -15,7 +15,7 @@ use crate::inventory::Entry;
 const W: usize = 64;
 
 /// Calls f(pos, mixed_hash) for every selected, non-uniform 64-byte window (pos = window start).
-fn windows(mut r: impl Read, mask: u64, f: &mut impl FnMut(u64, u64)) -> Result<()> {
+pub(crate) fn windows(mut r: impl Read, mask: u64, f: &mut impl FnMut(u64, u64)) -> Result<()> {
     const B: u64 = 0x100000001b3;
     let mut pw = 1u64; // B^W
     for _ in 0..W {
@@ -60,7 +60,7 @@ fn open_entry<'a>(z: &'a mut zip::ZipArchive<BufReader<File>>, name: &str) -> Re
     Ok(z.by_name(name)?)
 }
 
-fn covered(pos: &[u64]) -> u64 {
+pub(crate) fn covered(pos: &[u64]) -> u64 {
     let (mut tot, mut end) = (0u64, 0u64);
     for &p in pos {
         let e = p + W as u64;
@@ -70,9 +70,9 @@ fn covered(pos: &[u64]) -> u64 {
     tot
 }
 
-struct Edition {
-    root: PathBuf,
-    by_path: HashMap<String, Vec<(String, String)>>, // lowercase entry path -> (file, entry)
+pub(crate) struct Edition {
+    pub root: PathBuf,
+    pub by_path: HashMap<String, Vec<(String, String)>>, // lowercase entry path -> (file, entry)
 }
 
 fn load_edition(root: &Path, jsonl: &Path) -> Result<Edition> {
@@ -86,7 +86,7 @@ fn load_edition(root: &Path, jsonl: &Path) -> Result<Edition> {
     Ok(Edition { root: root.to_path_buf(), by_path })
 }
 
-fn source_set(ed: &Edition, path: &str, mask: u64) -> Result<HashSet<u64>> {
+pub(crate) fn source_set(ed: &Edition, path: &str, mask: u64) -> Result<HashSet<u64>> {
     let mut s = HashSet::new();
     for (file, entry) in ed.by_path.get(path).map(|v| v.as_slice()).unwrap_or(&[]) {
         let mut z = zip::ZipArchive::new(BufReader::new(File::open(ed.root.join(file))?))?;
@@ -97,9 +97,15 @@ fn source_set(ed: &Edition, path: &str, mask: u64) -> Result<HashSet<u64>> {
     Ok(s)
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64, min_cover: u64, min_windows: usize) -> Result<()> {
+pub(crate) struct Index {
+    pub keys: Vec<u64>,
+    pub ids: Vec<u32>,
+    pub srcs: Vec<(usize, String, Option<String>)>,
+    pub editions: Vec<Edition>,
+}
+
+pub(crate) fn build_index(baselines: &[PathBuf], roots: &[PathBuf], mdiv: u64) -> Result<Index> {
     let mask = mdiv - 1;
-    // --- 1. index all distinct retail content (all editions)
     let mut items: HashMap<String, (usize, String, Option<String>)> = HashMap::new(); // hash -> (edition, file, entry)
     let mut editions = vec![];
     for (i, (root, jl)) in roots.iter().zip(baselines).enumerate() {
@@ -153,6 +159,13 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
     let index_src: Vec<u32> = pairs.iter().map(|p| p.1).collect();
     drop(pairs);
     eprintln!("index: {} sampled windows ({:.1} GB)", index.len(), index.len() as f64 * 12e-9);
+
+    Ok(Index { keys: index, ids: index_src, srcs, editions })
+}
+
+pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64, min_cover: u64, min_windows: usize) -> Result<()> {
+    let mask = mdiv - 1;
+    let Index { keys: index, ids: index_src, srcs, editions } = build_index(baselines, roots, mdiv)?;
 
     // --- 2. distinct overlay contents
     let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
