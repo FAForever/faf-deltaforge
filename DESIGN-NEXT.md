@@ -225,6 +225,47 @@ git rev-list --objects --all \
 5. **Edition differences:** how many files really differ between Steam / GOG / CD+3599 /
    localized versions.
 
+### 4.12 Decisions and results from the test field (Nov 2026)
+
+Measured numbers: `out/*_report.txt`, memory notes in the repo history (commits dd62798..a950367).
+
+**Graph model.** Every file content is a node (hash). An edge says `target = sources + patch`
+(4.3). Roots are the client's retail files; they are never distributed. The client takes the
+cheapest path from whatever it holds: retail, its installed version, or anything reconstructed
+locally. Chains of previous-version patches need no extra server storage. Measured gain over
+fixed recipes is small for the overlay (1-2 MB per update), because cost is dominated by
+genuinely new FAF content (textures). Reverse edges (latest -> older version) for replays
+are not yet modelled.
+
+**Client layout.** The retail install is never modified. Everything generated lives in a
+separate work directory, with a size-limited cache (least recently used evicted first;
+configurable size). Reconstructed intermediates (old versions, keyframes, anchors) are
+cacheable because they are cheap to rebuild and costly to download.
+
+**Keyframes.** No measurable gain for overlay files (T = 20/30/50 %): drop for the overlay.
+Keep the mechanism only if later data (e.g. a freshly compiled exe) shows drift.
+
+**Age tiers** (overlay, latest = 3840): update from <= 1 year old costs <= ~14 MB, replay of any
+version from a current client costs 5-15 MB, update from >= 2 years old costs 270-450 MB (fresh
+install 466 MB). That satisfies "older = larger download acceptable".
+
+**Executable.** zstd patch-from is useless for exes; use bsdiff (about 0.6 MB from the edition
+exe, 0-4 KB per previous-build hop). Legacy exes: one anchor per edition + the previous-build
+chain, not 195 independent retail patches. The future clean-source exe only matches the newest
+state and does not replace legacy exes; it is a new root with no retail dependency.
+
+**Leak budget instead of zero tolerance.** The anchors carry about 338 KB (Steam client) /
+518 KB (GOG client) of retail code (.text) that exists only in the other edition's exe
+(`out/exeleak_report.txt`); the client's other files could source only about 48 / 8 KB. Owner
+position: a patch with excerpts is not the whole copyrighted work. Policy: the compliance check
+(4.7) reports literal bytes per patch against a configured budget; overlay patches are at
+most ~391 B, only the exe anchors use the exception. Needs sign-off by FAF counsel before
+release. Option kept open: drop legacy exes and run old replays on the newest exe.
+
+**Still open.** Mount order for ~600 cross-part path conflicts (check `init_faf*.lua`);
+overlay patches against the GOG baseline; compliance check on actual patch literals;
+reverse patches for replays; HDiffPatch comparison; DDS compression of the new textures.
+
 ## 5. Test field (Rust)
 
 Goal: measure every assumption above with real data before building the product.
