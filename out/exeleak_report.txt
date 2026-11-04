@@ -1,0 +1,27 @@
+195 builds, 1419275 distinct target windows
+per build: retail-matching bytes NOT in client's own exe (KB): A = in client's other files, B = only in the other edition
+ build |  steam:tot        A        B |    gog:tot        A        B
+  3608 |      389.7     51.0    338.7 |      526.2      8.4    517.8
+  3628 |      389.7     51.0    338.7 |      526.2      8.4    517.8
+  3656 |      389.7     51.0    338.7 |      526.2      8.4    517.8
+  3681 |      389.7     51.0    338.7 |      526.2      8.4    517.8
+  3706 |      384.7     46.1    338.6 |      525.0      7.2    517.8
+  3726 |      384.7     46.1    338.6 |      524.8      7.2    517.7
+  3746 |      384.5     46.1    338.5 |      524.8      7.2    517.6
+  3767 |      384.4     46.1    338.4 |      524.8      7.2    517.6
+  3806 |      384.4     46.1    338.3 |      524.7      7.2    517.5
+  3826 |      384.4     46.1    338.3 |      524.6      7.2    517.4
+  3840 |      384.3     46.1    338.2 |      524.3      7.2    517.2
+mean steam: total 386.3 KB, A 47.8 KB (locally sourceable), B 338.5 KB (only other edition)
+  A comes from (windows summed over builds): [("steam:bin/MohoEngine.dll", 565177), ("steam:bin/GDFBinary.dll", 37185), ("steam:bin/msvcr80.dll", 12480), ("steam:bin/gpgcore.dll", 6240), ("steam:bin/gpggal.dll", 3705), ("steam:bin/BsSndRpt.exe", 1755)]
+mean gog: total 525.3 KB, A 7.6 KB (locally sourceable), B 517.7 KB (only other edition)
+  A comes from (windows summed over builds): [("gog:__redist/DirectX/DXSETUP.exe", 25350), ("gog:bin/MohoEngine.dll", 22882), ("gog:tmp/crcdll.dll", 9165), ("gog:bin/GDFBinary.dll", 6633), ("gog:__redist/DirectX/DSETUP.dll", 5850), ("gog:bin/wxmsw24u-vs80.dll", 5460)]
+build 3840, client steam: B regions by PE section:
+  .data                 5.3 KB of    384.0 KB section
+  .rdata               15.4 KB of   3196.0 KB section
+  .text               317.3 KB of   8236.0 KB section
+  PSFD00                0.2 KB of     12.0 KB section
+build 3840, client gog: B regions by PE section:
+  .data                 1.8 KB of    384.0 KB section
+  .rdata                9.2 KB of   3196.0 KB section
+  .text               506.1 KB of   8236.0 KB section
