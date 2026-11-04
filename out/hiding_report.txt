@@ -1,0 +1,39 @@
+v3626: unmounted retail archives []
+  entries in them: 0 (0.0 MB); provided anyway by FAF/other mounted archives: 0; LOST to the game: 0 (0.0 MB)
+    by extension: []
+v3638: unmounted retail archives []
+  entries in them: 0 (0.0 MB); provided anyway by FAF/other mounted archives: 0; LOST to the game: 0 (0.0 MB)
+    by extension: []
+v3721: unmounted retail archives []
+  entries in them: 0 (0.0 MB); provided anyway by FAF/other mounted archives: 0; LOST to the game: 0 (0.0 MB)
+    by extension: []
+v3750: unmounted retail archives ["editor.scd", "lua.scd", "mohodata.scd", "schook.scd"]
+  entries in them: 531 (62.6 MB); provided anyway by FAF/other mounted archives: 461; LOST to the game: 70 (54.9 MB)
+    lost from editor.scd: 62 entries, 54.9 MB
+    lost from schook.scd: 8 entries, 0.0 MB
+    by extension: [("brush", 38, 44.5), ("raw", 12, 8.2), ("filter", 4, 2.1), ("lua", 11, 0.0), ("raze", 1, 0.0), ("bmp", 1, 0.0)]
+v3818: unmounted retail archives ["editor.scd", "lua.scd", "mohodata.scd", "schook.scd"]
+  entries in them: 531 (62.6 MB); provided anyway by FAF/other mounted archives: 457; LOST to the game: 74 (54.9 MB)
+    lost from editor.scd: 62 entries, 54.9 MB
+    lost from lua.scd: 4 entries, 0.0 MB
+    lost from schook.scd: 8 entries, 0.0 MB
+    by extension: [("brush", 38, 44.5), ("raw", 12, 8.2), ("filter", 4, 2.1), ("lua", 15, 0.0), ("raze", 1, 0.0), ("bmp", 1, 0.0)]
+    lost entry lua.scd: lua/ai/strategy-test.lua (1642 B)
+    lost entry lua.scd: lua/sim/strategybuilder.lua (941 B)
+    lost entry lua.scd: lua/sim/strategymanager.lua (1857 B)
+    lost entry lua.scd: lua/ui/dialogs/createunitfilters.lua (7282 B)
+    lost entry lua.scd: lua/ui/game/layouts/chat_layout.lua (2429 B)
+    lost entry schook.scd: schook/lua/globalinit.lua (878 B)
+    lost entry schook.scd: schook/lua/sessioninit.lua (101 B)
+    lost entry schook.scd: schook/lua/simsync.lua (5378 B)
+    lost entry schook.scd: schook/lua/usersync.lua (8612 B)
+    lost entry schook.scd: schook/lua/maui/window.lua (2891 B)
+    lost entry schook.scd: schook/lua/sim/weapon.lua (2154 B)
+    lost entry schook.scd: schook/lua/siminit.lua (2088 B)
+    lost entry schook.scd: schook/lua/userinit.lua (326 B)
+v3840: unmounted retail archives ["editor.scd", "lua.scd", "mohodata.scd", "schook.scd"]
+  entries in them: 531 (62.6 MB); provided anyway by FAF/other mounted archives: 456; LOST to the game: 75 (54.9 MB)
+    lost from editor.scd: 62 entries, 54.9 MB
+    lost from lua.scd: 5 entries, 0.0 MB
+    lost from schook.scd: 8 entries, 0.0 MB
+    by extension: [("brush", 38, 44.5), ("raw", 12, 8.2), ("filter", 4, 2.1), ("lua", 16, 0.0), ("raze", 1, 0.0), ("bmp", 1, 0.0)]

@@ -289,6 +289,16 @@ dictionary (same-path source + derived extra sources), window-level lower bound:
 expose its sequences, so exact literals need a bsdiff stream parse or zstd sequence API.
 `out/final_leak_report.txt`.
 
+**Hiding (quantified, `out/hiding_report.txt`).** Before version 3738 every retail archive is
+mounted. From 3738 on, `editor.scd`, `lua.scd`, `mohodata.scd` and `schook.scd` are not mounted
+(531 entries, 62.6 MB). 456 of those entries are provided anyway by FAF parts or other mounted
+archives. Only 75 retail entries are lost to the game: 62 editor entries (brushes/filters/raw,
+54.9 MB, map editor, marked unused in init), 8 `schook.scd` hooks, and 5 small `lua.scd` files
+(`ai/strategy-test.lua`, `sim/strategybuilder.lua`, `sim/strategymanager.lua`,
+`ui/dialogs/createunitfilters.lua`, `ui/game/layouts/chat_layout.lua`). So hiding needs no
+whiteout mechanism. Rule: the manifest carries the set of mounted retail archives per version
+(a short list), and the client builds its tree from that set plus the overlay.
+
 **Still open.** Exact patch literals; HDiffPatch comparison; DDS compression of the new
 textures; retail-only files the engine no longer mounts (hiding).
 

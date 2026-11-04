@@ -5,6 +5,7 @@ mod exe;
 mod exeleak;
 mod faf;
 mod finalcheck;
+mod hiding;
 mod inventory;
 mod keyframes;
 mod manifest;
@@ -127,6 +128,19 @@ enum Cmd {
         #[arg(long, default_value_t = 19)]
         level: i32,
     },
+    /// Hiding question: retail entries lost because their archive is no longer mounted.
+    Hiding {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+    },
     /// Exe analysis: FAF exe builds vs retail exe and vs previous build (zstd, bsdiff, leaks).
     Exe {
         #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
@@ -234,6 +248,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::MountCheck { dir, files_csv, logical_csv, baseline, out } => mountcheck::run(&dir, &files_csv, &logical_csv, &baseline, &out),
         Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
         Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
+        Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
         Cmd::Exe { dir, files_csv, baseline, roots, out, level, mdiv } => exe::run(&dir, &files_csv, &baseline, &roots, &out, level, mdiv),
         Cmd::Keyframes { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
             keyframes::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
