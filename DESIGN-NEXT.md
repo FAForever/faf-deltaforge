@@ -295,8 +295,12 @@ mounted. From 3738 on, `editor.scd`, `lua.scd`, `mohodata.scd` and `schook.scd` 
 archives. Only 75 retail entries are lost to the game: 62 editor entries (brushes/filters/raw,
 54.9 MB, map editor, marked unused in init), 8 `schook.scd` hooks, and 5 small `lua.scd` files
 (`ai/strategy-test.lua`, `sim/strategybuilder.lua`, `sim/strategymanager.lua`,
-`ui/dialogs/createunitfilters.lua`, `ui/game/layouts/chat_layout.lua`). So hiding needs no
-whiteout mechanism. Rule: the manifest carries the set of mounted retail archives per version
+`ui/dialogs/createunitfilters.lua`, `ui/game/layouts/chat_layout.lua`). Checked against the shipped
+`lua.3840.nx2` (the `~/faf/fa` clone ends at Dec 2020, v1.5.3634, so it only gives history): the
+5 files are dead code. Nothing imports them; the only `import()` of a lost file is
+`SkirmishStrategyList.lua` -> `strategy-test.lua`, and nothing imports `SkirmishStrategyList.lua`.
+`StrategyBuilder.lua` / `StrategyManager.lua` still existed in fa `develop` in 2020 and were
+removed later; the others never existed there. So hiding needs no whiteout mechanism. Rule: the manifest carries the set of mounted retail archives per version
 (a short list), and the client builds its tree from that set plus the overlay.
 
 **Still open.** Exact patch literals; HDiffPatch comparison; DDS compression of the new
