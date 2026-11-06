@@ -165,6 +165,24 @@ enum Cmd {
         versions: Vec<u32>,
         #[arg(long, default_value_t = 10)]
         level: i32,
+        /// Compliance gate: max retail bytes a single overlay recipe may carry (lower-bound measurement)
+        #[arg(long, default_value_t = 65536)]
+        max_leak: u64,
+        /// Compliance gate: same for an exe recipe (bsdiff anchors need a literal budget, see DESIGN-NEXT.md 4.12)
+        #[arg(long, default_value_t = 1048576)]
+        max_leak_exe: u64,
+        /// Window sampling divisor of the gate (power of two; smaller = finer, more memory)
+        #[arg(long, default_value_t = 32)]
+        leak_mdiv: u64,
+        /// Disable the compliance gate
+        #[arg(long)]
+        no_leak_gate: bool,
+        /// Publish even if recipes over budget leave an edition without a usable recipe
+        #[arg(long)]
+        allow_leak_violations: bool,
+        /// Where the gate writes its per-recipe leak list
+        #[arg(long, default_value = "out/leak_gate.csv")]
+        leak_report: PathBuf,
     },
     /// Prototype client: build the tree for a version from a repository and a local retail install.
     Install {
@@ -326,7 +344,10 @@ fn main() -> anyhow::Result<()> {
         Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
         Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
         Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
-        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level } => proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level),
+        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level, max_leak, max_leak_exe, leak_mdiv, no_leak_gate, allow_leak_violations, leak_report } => {
+            let gc = proto::GateCfg { enabled: !no_leak_gate, mdiv: leak_mdiv, max_leak, max_leak_exe, allow_violations: allow_leak_violations, report: leak_report };
+            proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level, &gc)
+        }
         Cmd::Install { repo, s3_endpoint, s3_region, retail, work, version, cache_mb, rescan } => {
             let r = remote::Repo::parse(&repo, &remote::Opts { s3_endpoint, s3_region })?;
             proto::install(&r, &retail, &work, version, cache_mb, rescan)

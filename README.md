@@ -1,0 +1,167 @@
+# deltaforge-nx
+
+Measurement test field and working prototype for the next-generation FAF patching system
+(successor of BiReUS and of the never-released Java Deltaforge).
+
+**Problem.** A FAF version is a small overlay on top of the retail game (Supreme Commander: Forged
+Alliance, Steam or GOG). We may not distribute any original game content. Derived files may only be
+shipped as patches against content the client already has locally. Players must be able to run old
+versions (replays) as well as the current one, and the current version has to stay small to download.
+
+**Approach.** Content-addressed graph. Every file is a node (SHA-256). A target is produced from
+sources plus a recipe (`zstd` full file, `zstd-patch` against retail/previous content, `bsdiff` for the
+exe, `copy` from retail). The retail files are roots that exist only on the client. The client picks the
+cheapest recipe whose sources it holds. The server is plain static files (a directory, any HTTP
+server, a CDN or an S3-compatible bucket).
+
+Read first: [`DESIGN-NEXT.md`](DESIGN-NEXT.md) (requirements, findings, decisions, prototype notes).
+[`CLAUDE.md`](CLAUDE.md) holds the project rules and the facts about the input data.
+
+## Hard rule
+
+Never distribute copyrighted original content. Patches are generated against local retail files, and
+nothing original is uploaded. The one agreed exception is a measured, per-patch leak budget for exe
+anchors (see DESIGN-NEXT.md 4.12). Counsel should confirm it before release.
+
+## Build
+
+```
+cargo build --release          # binary: target/release/deltaforge-nx
+cargo test --release remote    # SigV4 / HMAC unit tests
+```
+
+Needs a current Rust toolchain (tested with cargo 1.99).
+
+## Inputs (all local, none are in the repo)
+
+| Input | Default location |
+|---|---|
+| Steam retail | `~/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance` |
+| GOG retail | `~/faf/faf-gog` |
+| FAF legacy files (2303 files, 49 GB) | `~/faf/legacy-featured-mod-files/updates_faf_files` |
+| Version tables | `data/updates_faf.csv`, `data/updates_faf_files.csv` (committed) |
+| Retail inventories | `out/steam.jsonl`, `out/gog.jsonl` (committed, made by `scan-retail`) |
+
+Version resolution: FAF version N uses, for each logical file (fileId), the row with the highest
+`version` <= N. `.nxt` / `.nx2` files are plain zips with a full snapshot of one mod part.
+
+## The prototype: publish, push, install, verify
+
+```
+# 1. Server side: build a static repository for some versions (needs retail + legacy files)
+deltaforge-nx publish --repo work/repo --versions 3830,3838,3840 [--level 10]
+
+# 2. Optional: upload it to an S3-compatible bucket
+export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
+deltaforge-nx push --from work/repo --to s3://bucket/prefix --s3-endpoint https://s3.example.org
+
+# 3. Client side: build the tree for a version from a repository and a local retail install
+deltaforge-nx install --repo <dir | https://host/base | s3://bucket/prefix> \
+    --retail <retail root> --work <work dir> --version 3840 [--cache-mb N] [--s3-endpoint URL]
+
+# 4. Check an installed tree against the legacy FAF files
+deltaforge-nx verify --retail <retail root> --work <work dir> --version 3840
+```
+
+**Repository layout** (everything is immutable except `index.json`):
+
+```
+index.json                 list of published versions
+manifests/<version>.json   overlay entries (path, hash, size, recipes) + retail archives the engine mounts
+blobs/<sha256 hex>         patch or FAF-authored file, named by its hash
+```
+
+**`publish`** (server). Resolves each version, drops parts the engine never mounts, omits entries that
+every edition's retail already provides, and writes recipes per entry (full `zstd`, `zstd-patch` with
+the retail sources and optionally the previous version as dictionary, `bsdiff` for the exe, `copy`).
+Defaults for `--dir`, `--files-csv`, `--logical-csv`, `--baseline`, `--roots`, `--derived` match the
+inputs above.
+
+**Compliance gate** (on by default). `publish` measures, per recipe, the retail bytes that the blob
+would have to carry because the recipe's sources lack them (lower bound, see DESIGN-NEXT.md). Recipes
+over `--max-leak` (default 65536 B, overlay) or `--max-leak-exe` (default 1 MiB, exe anchors) are
+not published, and publish fails if an edition would be left without a usable recipe unless
+`--allow-leak-violations` is given. The per-recipe list goes to `--leak-report` (`out/leak_gate.csv`).
+The budgets are placeholders until counsel sets them.
+
+**`push`**. Uploads blobs first (skipping those already present), then manifests, then `index.json`, so
+a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
+
+**`install`** (client).
+1. Indexes the retail install once (cached in `<work>/retail_index.jsonl`; `--rescan` forces it). Retail is
+   never modified, and nothing is uploaded.
+2. Fetches `manifests/<version>.json`.
+3. For each distinct content hash picks the cheapest recipe whose sources it holds (retail content or
+   content already in the store). There is no fallback to a full download of derived content. If no
+   recipe is usable it stops with "verify your game files".
+4. Downloads the blob, checks its SHA-256, applies the recipe, checks the result's SHA-256 and writes
+   it atomically into `<work>/store/<hex>`.
+5. Hard-links `<work>/trees/<version>/<path>` from the store and writes `mounts.json`.
+6. Evicts the least recently used store content that the current version does not need once the store
+   exceeds `--cache-mb` (0 = unlimited).
+
+`<repo>` can be a directory, `http(s)://` (plain GET) or `s3://bucket/prefix`. For S3, give
+`--s3-endpoint` (or `$AWS_ENDPOINT_URL`) and optionally `--s3-region` (or `$AWS_REGION`). URLs are
+path-style, so MinIO, R2 and Ceph should work. Requests are signed with AWS Signature V4 if
+`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optionally `AWS_SESSION_TOKEN`) are set, otherwise
+they are anonymous (public bucket). Network errors, 429 and 5xx are retried with backoff.
+Integrity never depends on the transport: blob and result hashes are always checked.
+
+**`verify`**. Rebuilds the engine-visible file set for the version from the legacy zips plus the
+client's retail index and compares every path's hash, extra files and the exe. Needs the legacy files,
+so it is a development check and not for end users.
+
+### Measured results (versions 3689..3840, Steam and GOG)
+
+Every checked install is byte-identical to the legacy reference (27,456 engine-visible paths at 3840,
+0 wrong, 0 missing, 0 extra, exe identical).
+
+| Case | Download |
+|---|---|
+| Fresh 3830 | 478 MB |
+| Update 3830 to 3840 (incl. exe) | 16.6 MB |
+| Fresh 3720 | 77 MB |
+| 3761 to 3840 | 315 MB |
+
+### Not done yet
+
+Manifest signing, multi-hop recipe chains in the client, keyframes, exact patch literals (the gate is a lower bound), non-FAF-part files (`init_faf.lua`, DLLs), cache locking across concurrent
+installs, resume of partial downloads, and testing against real AWS. See DESIGN-NEXT.md 4.13.
+
+## Measurement commands
+
+All of these read the inputs above and write reports and CSVs into `out/` (committed, so the numbers
+in DESIGN-NEXT.md can be traced). Defaults for the shared options (`--dir`, `--files-csv`,
+`--logical-csv`, `--baseline`, `--roots`, `-o/--out`) match the table of inputs. `--help` lists all.
+
+| Command | Purpose |
+|---|---|
+| `scan-retail <root> -o f.jsonl` | Phase 1: inventory of every loose file and every `.scd`/zip entry (SHA-256), about 2 s |
+| `diff-retail a b [--limit]` | Phase 1: compare two inventories by content hash (Steam vs GOG: only 7 differ) |
+| `scan-faf [--skip-md5]` | Phase 2: resolve manifests for all versions 1..3840, classify entries vs retail, overlay sizes, change frequency |
+| `compliance [--mdiv --min-cover --min-windows]` | Find retail content inside FAF files (rolling hash), write `derived_sources.csv` |
+| `final-check [--mdiv]` | Residual leak against the final dictionaries (lower bound, not exact literals) |
+| `simulate [--level]` | zstd patch-from sizes per content and download scenarios |
+| `keyframes [--level]` | Keyframe policies, forward and reverse chains: storage vs download |
+| `build-manifests` | Overlay-only manifests per version with full and delta zstd sizes |
+| `edition-diff` | Patches against the GOG baseline vs the Steam baseline |
+| `mount-check` | Engine mount order (first mounted wins, whitelists) vs the highest-fileId rule |
+| `hiding` | Retail entries lost because their archive is no longer mounted |
+| `exe [--level --mdiv]` | FAF exe builds vs retail exe and vs the previous build (zstd, bsdiff, leaks) |
+| `exe-leak [--mdiv]` | Where the leaked exe bytes come from (client's other files, other edition) |
+
+Typical order to reproduce from scratch: `scan-retail` for both editions, `scan-faf`, `compliance`,
+then the rest. `compliance` must run before the commands that read `out/derived_sources.csv`.
+
+## Source layout
+
+| File | Content |
+|---|---|
+| `src/proto.rs` | prototype: publish, install, verify, push |
+| `src/remote.rs` | repository transports (directory, HTTP, S3 with SigV4) |
+| `src/faf.rs` | CSV parsing and version resolution |
+| `src/inventory.rs` | retail scan |
+| `src/simulate.rs`, `keyframes.rs`, `manifest.rs` | size measurements |
+| `src/compliance.rs`, `finalcheck.rs`, `exe.rs`, `exeleak.rs` | leak measurements |
+| `src/mountcheck.rs`, `hiding.rs`, `editiondiff.rs` | engine behaviour and edition checks |
+| `src/main.rs` | CLI |

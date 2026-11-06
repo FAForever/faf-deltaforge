@@ -338,6 +338,28 @@ are small; the unlimited content store ends at 5.0 GB. Caveat: `verify` shares `
 `publish`, so a wrong mount-order assumption would not show up here (that is what `mount-check`
 covers). Versions without a row equal the previous version, and version 1 (pre-3608) is not covered.
 
+Compliance gate in `publish` (`--max-leak`, `--max-leak-exe`, `--leak-mdiv`, `--no-leak-gate`,
+`--allow-leak-violations`, `--leak-report`): for every recipe it measures the retail bytes (any
+edition's retail) found in the target that the recipe's own sources do not contain, with the sampled
+rolling-hash windows of `compliance` (lower bound, runs of about 200 B or more). Recipes over budget
+are not published; publish fails if an edition is left with no recipe it can use with its own retail
+alone. Over-budget overlay recipes first get a dictionary repair (add the retail files that contain
+the uncovered windows, up to 8 rounds). Writing the gate found a real prototype bug: extra retail
+sources that are loose files (e.g. `bin/MohoEngine.dll`) were never put into dictionaries, which
+had left 20 specteam/albedo textures leaking 0.1-3.2 MB each; fixed, now matches `final-check`.
+Result for all 197 versions (`out/leak_gate_all.csv`, `out/proto_publish_all_gated.txt`):
+overlay 6,285 recipes with leak > 0, only 2 >= 64 KB (max 120 KB, total 2.4 MB); exe 393 recipes,
+388 of them are the per-build retail anchors with 185-330 KB each (95 MB summed over the repo),
+the 5 previous-build patches leak <= 313 B. At the default 64 KB overlay budget one recipe fails
+(`units/urb2303/urb2303_specteam.dds`, Steam only, 103 KB); Steam installs then fail from 3759 on with
+"no usable recipe", which is the gate working as intended. The default budget is a policy
+placeholder to be set with counsel; with 128 KiB all 197 versions verify byte-identical on both
+editions. Open point: `publish` emits a retail-anchor exe recipe for EVERY build (388 x ~250 KB of
+retail literals); the design wants one anchor per edition and a previous-build chain, which needs
+multi-hop chains in the client (not done), so the leak in the repository is far higher than the
+design intends. Hard disk note: the verify loops exhausted inodes (6.06 M) with many hard-linked
+trees; `install` keeps one tree per version by design, so a client should prune old trees.
+
 Transport (`src/remote.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
 `s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
 Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and

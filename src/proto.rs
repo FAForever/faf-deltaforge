@@ -140,6 +140,9 @@ impl Retail {
                     let a = e.file.trim_start_matches("gamedata/").to_lowercase();
                     r.vis.entry(a).or_default().entry(en.to_lowercase()).or_insert(e.hash.clone());
                 }
+            } else {
+                // loose file: derived_sources.csv names these as (file, "")
+                r.by_loc.insert((e.file.clone(), String::new()), e.hash.clone());
             }
         }
         r.scds = r.vis.keys().cloned().collect();
@@ -195,7 +198,46 @@ fn read_loc(dir: &Path, rows: &[crate::faf::Row], l: &Loc) -> Result<Vec<u8>> {
     }
 }
 
-pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32) -> Result<()> {
+/// Compliance gate: per recipe, the retail bytes (any edition) that the blob would have to carry because
+/// the recipe's own sources do not contain them. Measured with the sampled rolling-hash windows of
+/// `compliance` (lower bound: only runs of about 200 B or more are detected).
+pub struct GateCfg {
+    pub enabled: bool,
+    pub mdiv: u64,
+    /// budget per overlay recipe (bytes)
+    pub max_leak: u64,
+    /// budget per exe recipe (bytes)
+    pub max_leak_exe: u64,
+    /// publish anyway, listing violations (recipes over budget are still dropped)
+    pub allow_violations: bool,
+    pub report: PathBuf,
+}
+
+struct Gate {
+    keys: Vec<u64>,
+    ids: Vec<u32>,
+    srcs: Vec<(usize, String, Option<String>)>,
+    mask: u64,
+}
+
+pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32, gc: &GateCfg) -> Result<()> {
+    let gate: Option<Gate> = if gc.enabled {
+        eprintln!("building retail window index for the compliance gate (1/{}) ...", gc.mdiv);
+        let ix = crate::compliance::build_index(baselines, roots, gc.mdiv)?;
+        Some(Gate { keys: ix.keys, ids: ix.ids, srcs: ix.srcs, mask: gc.mdiv - 1 })
+    } else {
+        None
+    };
+    struct Leak {
+        path: String,
+        hash: String,
+        codec: String,
+        size: u64,
+        leak: u64,
+        budget: u64,
+        exe: bool,
+    }
+    let leaks: std::sync::Mutex<Vec<Leak>> = std::sync::Mutex::new(vec![]);
     let model = build(dir, files_csv, logical_csv, baselines, false)?;
     let retail: Vec<Retail> = baselines.iter().map(|b| Retail::load(b)).collect::<Result<_>>()?;
     let extra = load_extra(derived_csv)?;
@@ -321,7 +363,39 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
         .map(|j| -> Result<((String, String), Vec<Recipe>)> {
             let content = read_loc(dir, &model.rows, &j.loc)?;
             let mut recipes: Vec<Recipe> = vec![];
-            let mut push = |codec: &str, sources: Vec<String>, blob: Vec<u8>| -> Result<()> {
+            // retail windows found in the target (computed once); a recipe leaks those its sources lack
+            let hits: Vec<(u64, u64)> = match &gate {
+                Some(g) => {
+                    let mut hv = vec![];
+                    crate::compliance::windows(&content[..], g.mask, &mut |p, m| {
+                        if g.keys.binary_search(&m).is_ok() {
+                            hv.push((p, m));
+                        }
+                    })?;
+                    hv
+                }
+                None => vec![],
+            };
+            let mut push = |codec: &str, sources: Vec<String>, blob: Vec<u8>, srcb: &[u8]| -> Result<()> {
+                if let Some(g) = &gate {
+                    if !hits.is_empty() {
+                        let mut d: HashSet<u64> = HashSet::new();
+                        crate::compliance::windows(srcb, g.mask, &mut |_, m| {
+                            d.insert(m);
+                        })?;
+                        let leak = crate::compliance::covered(&hits.iter().filter(|(_, m)| !d.contains(m)).map(|h| h.0).collect::<Vec<_>>());
+                        if leak > 0 {
+                            let budget = if j.exe { gc.max_leak_exe } else { gc.max_leak };
+                            leaks.lock().unwrap().push(Leak { path: j.path.clone(), hash: j.hash.clone(), codec: codec.into(), size: j.size, leak, budget, exe: j.exe });
+                            if leak > budget {
+                                if std::env::var("GATE_DEBUG").is_ok() {
+                                    eprintln!("GATE {} codec {codec} sources {:?} dict {} B hits {} leak {leak}", j.path, sources, srcb.len(), hits.len());
+                                }
+                                return Ok(()); // over budget: this recipe is not published
+                            }
+                        }
+                    }
+                }
                 let h = put(&blob)?;
                 recipes.push(Recipe { codec: codec.into(), sources, blob: Some(h), blob_size: blob.len() as u64 });
                 Ok(())
@@ -339,23 +413,58 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                         continue;
                     }
                     let src = std::fs::read(roots[e].join("bin/SupremeCommander.exe"))?;
-                    push("bsdiff", vec![ex.hash.clone()], bsdiff_bytes(&src, &content)?)?;
+                    push("bsdiff", vec![ex.hash.clone()], bsdiff_bytes(&src, &content)?, &src)?;
                 }
                 if let (Some((ph, _)), Some(pb)) = (&j.prev, &prev_bytes) {
-                    push("bsdiff", vec![ph.clone()], bsdiff_bytes(pb, &content)?)?;
+                    push("bsdiff", vec![ph.clone()], bsdiff_bytes(pb, &content)?, pb)?;
                 }
             } else {
                 // editions that already hold this exact content are served by a copy recipe;
                 // for the others, one patch (or full) recipe per distinct dictionary
                 let mut distinct: Vec<Vec<String>> = vec![];
                 let ex = extra.get(&(j.path.clone(), j.crc, j.size));
-                for r in retail.iter().filter(|r| !r.by_hash.contains_key(&j.hash)) {
+                for (e, r) in retail.iter().enumerate().filter(|(_, r)| !r.by_hash.contains_key(&j.hash)) {
                     let mut l: Vec<String> = r.by_path.get(&j.path).cloned().into_iter().collect();
                     for (_, f, en) in ex.map(|v| v.as_slice()).unwrap_or(&[]) {
                         if let Some(h) = r.by_loc.get(&(f.clone(), en.clone())) {
                             if !l.contains(h) {
                                 l.push(h.clone());
                             }
+                        }
+                    }
+                    // dictionary repair: while the recipe would leak more than the budget, add the retail
+                    // files (of this edition) that contain the uncovered windows
+                    if let (Some(g), false) = (&gate, hits.is_empty()) {
+                        for _round in 0..8 {
+                            let mut dict = vec![];
+                            for h in &l {
+                                dict.extend(r.read(&roots[e], h)?);
+                            }
+                            let mut d: HashSet<u64> = HashSet::new();
+                            crate::compliance::windows(&dict[..], g.mask, &mut |_, m| {
+                                d.insert(m);
+                            })?;
+                            let unmatched: Vec<(u64, u64)> = hits.iter().filter(|(_, m)| !d.contains(m)).copied().collect();
+                            if crate::compliance::covered(&unmatched.iter().map(|h| h.0).collect::<Vec<_>>()) <= gc.max_leak {
+                                break;
+                            }
+                            let mut tally: HashMap<String, usize> = HashMap::new();
+                            for (_, m) in &unmatched {
+                                if let Ok(i) = g.keys.binary_search(m) {
+                                    let (ed, f, en) = &g.srcs[g.ids[i] as usize];
+                                    if let Some(h) = retail[*ed].by_loc.get(&(f.clone(), en.clone().unwrap_or_default())) {
+                                        if r.by_hash.contains_key(h) && !l.contains(h) {
+                                            *tally.entry(h.clone()).or_default() += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut t: Vec<(String, usize)> = tally.into_iter().collect();
+                            t.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                            if t.is_empty() {
+                                break;
+                            }
+                            l.extend(t.into_iter().take(2).map(|x| x.0));
                         }
                     }
                     if !distinct.contains(&l) {
@@ -370,7 +479,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                     }
                     let (codec, base) = if l.is_empty() { ("zstd", zpatch_bytes(&content, None, level)?) } else { ("zstd-patch", zpatch_bytes(&content, Some(&dict), level)?) };
                     let base_len = base.len();
-                    push(codec, l.clone(), base)?;
+                    push(codec, l.clone(), base, &dict)?;
                     if let (Some((ph, _)), Some(pb)) = (&j.prev, &prev_bytes) {
                         let mut d2 = dict.clone();
                         d2.extend_from_slice(pb);
@@ -378,7 +487,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                         if p.len() < base_len {
                             let mut s2 = l.clone();
                             s2.push(ph.clone());
-                            push("zstd-patch", s2, p)?;
+                            push("zstd-patch", s2, p, &d2)?;
                         }
                     }
                 }
@@ -395,6 +504,46 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .collect();
+
+    // ---- compliance gate: report, and make sure every edition still has a standalone recipe
+    if gate.is_some() {
+        let lk = leaks.into_inner().unwrap();
+        let mut w = std::io::BufWriter::new(File::create(&gc.report)?);
+        writeln!(w, "path,hash,codec,size,leak_bytes,budget,over_budget")?;
+        for l in &lk {
+            writeln!(w, "{},{},{},{},{},{},{}", l.path, l.hash, l.codec, l.size, l.leak, l.budget, l.leak > l.budget)?;
+        }
+        drop(w);
+        let over: Vec<&Leak> = lk.iter().filter(|l| l.leak > l.budget).collect();
+        let stat = |exe: bool| {
+            let v: Vec<&Leak> = lk.iter().filter(|l| l.exe == exe).collect();
+            format!("{} recipes with leak > 0, {} >= 1 KB, {} >= 64 KB, max {} B, total {:.2} MB", v.len(), v.iter().filter(|l| l.leak >= 1024).count(), v.iter().filter(|l| l.leak >= 65536).count(), v.iter().map(|l| l.leak).max().unwrap_or(0), v.iter().map(|l| l.leak).sum::<u64>() as f64 / 1048576.0)
+        };
+        println!("compliance gate (1/{} sampling, lower bound): overlay budget {} B, exe budget {} B", gc.mdiv, gc.max_leak, gc.max_leak_exe);
+        println!("  overlay: {}", stat(false));
+        println!("  exe:     {}", stat(true));
+        println!("  recipes over budget (dropped): {}, report {}", over.len(), gc.report.display());
+        // every edition needs a recipe it can use with its own retail alone (the previous-version chain is optional)
+        let mut uncovered: Vec<String> = vec![];
+        for j in &jobs {
+            let rs = &table[&(j.path.clone(), j.hash.clone())];
+            for (e, r) in retail.iter().enumerate() {
+                if r.by_hash.contains_key(&j.hash) || rs.iter().any(|x| x.codec == "copy" || x.sources.iter().all(|h| r.by_hash.contains_key(h))) {
+                    continue;
+                }
+                uncovered.push(format!("{} {} (edition {e})", j.path, j.hash));
+            }
+        }
+        if !uncovered.is_empty() {
+            println!("  {} (path, edition) pairs left without a standalone recipe, e.g.:", uncovered.len());
+            for u in uncovered.iter().take(10) {
+                println!("    {u}");
+            }
+            if !gc.allow_violations {
+                bail!("compliance gate failed: {} recipes over budget leave {} (content, edition) pairs unservable; adjust --max-leak / --max-leak-exe, fix the derived sources, or pass --allow-leak-violations", over.len(), uncovered.len());
+            }
+        }
+    }
 
     // ---- pass 4: manifests
     let mut index = vec![];
