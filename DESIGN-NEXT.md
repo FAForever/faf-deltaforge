@@ -360,6 +360,26 @@ multi-hop chains in the client (not done), so the leak in the repository is far 
 design intends. Hard disk note: the verify loops exhausted inodes (6.06 M) with many hard-linked
 trees; `install` keeps one tree per version by design, so a client should prune old trees.
 
+Multi-hop chains (client `Resolver` in `src/proto.rs`): the client treats contents as nodes of a
+recipe graph. A source is free if the client holds it (retail or store); otherwise it has to be built
+by its own recipe. It computes the cheapest download over all chains (memoised, cycle-safe), builds
+intermediate contents in memory only and stores just the final content, so a 197-build exe chain does
+not fill the store. The manifest carries the intermediate nodes as `aux` (currently only the exe
+chain; overlay recipes still use retail or already-stored sources only). `publish --exe-anchor-every N`
+controls the retail-anchor exe recipes: 0 (default) = only for the first published build, every later
+build is a bsdiff from the previous build (0-5 KB); 1 = every build is an anchor (old behaviour).
+Effect on the repository (all 197 versions): exe recipes with retail leak 393 -> 7 (2 anchors, 5 tiny
+chain patches), total exe leak 95.3 MB -> 0.5 MB, repository 1,011 MB -> 779 MB. Tests: the
+incremental walk through all 197 versions verifies byte-identical on Steam and GOG (197/197 each,
+660 MB downloaded in total, same as before); a fresh install of 3840 has to walk the whole chain
+(193 intermediate hops): 483 MB, 10 s, 1.3 GB peak memory, byte-identical on both editions
+(`out/chain_fresh.txt`, `out/verify_chain_*.txt`, `out/leak_gate_chainall.csv`). Cost of long chains is
+CPU only (one bsdiff apply of a 12 MB exe per hop); skip patches or periodic anchors
+(`--exe-anchor-every K`) would shorten it, not needed so far. The gate's "standalone recipe" check
+is chain-aware for the exe. Not done: chains for overlay content (e.g. previous-version patches
+whose previous content the client does not hold), parallel duplicate work when an entry's source is
+another entry that is not stored yet.
+
 Transport (`src/remote.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
 `s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
 Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and

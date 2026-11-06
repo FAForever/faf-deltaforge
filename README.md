@@ -74,6 +74,8 @@ blobs/<sha256 hex>         patch or FAF-authored file, named by its hash
 **`publish`** (server). Resolves each version, drops parts the engine never mounts, omits entries that
 every edition's retail already provides, and writes recipes per entry (full `zstd`, `zstd-patch` with
 the retail sources and optionally the previous version as dictionary, `bsdiff` for the exe, `copy`).
+The exe is anchored to the retail exe only for the first published build; later builds are patches from
+the previous build (`--exe-anchor-every N` adds periodic anchors).
 Defaults for `--dir`, `--files-csv`, `--logical-csv`, `--baseline`, `--roots`, `--derived` match the
 inputs above.
 
@@ -91,8 +93,10 @@ a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
 1. Indexes the retail install once (cached in `<work>/retail_index.jsonl`; `--rescan` forces it). Retail is
    never modified, and nothing is uploaded.
 2. Fetches `manifests/<version>.json`.
-3. For each distinct content hash picks the cheapest recipe whose sources it holds (retail content or
-   content already in the store). There is no fallback to a full download of derived content. If no
+3. For each distinct content hash picks the cheapest way to build it: a recipe whose sources it holds
+   (retail content or content already in the store), or a chain of recipes through intermediate
+   contents listed in the manifest's `aux` (the exe is chained from build to build; intermediates
+   are built in memory and not stored). There is no fallback to a full download of derived content. If no
    recipe is usable it stops with "verify your game files".
 4. Downloads the blob, checks its SHA-256, applies the recipe, checks the result's SHA-256 and writes
    it atomically into `<work>/store/<hex>`.
@@ -125,7 +129,7 @@ Every checked install is byte-identical to the legacy reference (27,456 engine-v
 
 ### Not done yet
 
-Manifest signing, multi-hop recipe chains in the client, keyframes, exact patch literals (the gate is a lower bound), non-FAF-part files (`init_faf.lua`, DLLs), cache locking across concurrent
+Manifest signing, keyframes, chains for overlay content (the exe has multi-hop chains), exact patch literals (the gate is a lower bound), non-FAF-part files (`init_faf.lua`, DLLs), cache locking across concurrent
 installs, resume of partial downloads, and testing against real AWS. See DESIGN-NEXT.md 4.13.
 
 ## Measurement commands

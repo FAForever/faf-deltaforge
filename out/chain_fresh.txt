@@ -1,0 +1,3 @@
+Fresh install of 3840 from work/repo-chainall (197 versions, exe anchored only at the first build), both editions.
+steam: 10.1 s, peak rss 1339 MB, 9861 blobs = 483.09 MB, 193 intermediate hops; verify: 27456 correct, 0 wrong/missing, 0 extra, exe identical
+gog:   10.7 s, peak rss 1397 MB, 9861 blobs = 482.98 MB, 193 intermediate hops; verify: 27456 correct, 0 wrong/missing, 0 extra, exe identical

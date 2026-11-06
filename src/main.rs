@@ -180,6 +180,10 @@ enum Cmd {
         /// Publish even if recipes over budget leave an edition without a usable recipe
         #[arg(long)]
         allow_leak_violations: bool,
+        /// Exe: emit retail-anchor recipes for every N-th build (0 = only for the first published build, all
+        /// others chain from the previous build; 1 = every build is an anchor, the old behaviour)
+        #[arg(long, default_value_t = 0)]
+        exe_anchor_every: u32,
         /// Where the gate writes its per-recipe leak list
         #[arg(long, default_value = "out/leak_gate.csv")]
         leak_report: PathBuf,
@@ -344,9 +348,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
         Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
         Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
-        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level, max_leak, max_leak_exe, leak_mdiv, no_leak_gate, allow_leak_violations, leak_report } => {
+        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level, max_leak, max_leak_exe, leak_mdiv, no_leak_gate, allow_leak_violations, exe_anchor_every, leak_report } => {
             let gc = proto::GateCfg { enabled: !no_leak_gate, mdiv: leak_mdiv, max_leak, max_leak_exe, allow_violations: allow_leak_violations, report: leak_report };
-            proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level, &gc)
+            proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level, &gc, exe_anchor_every)
         }
         Cmd::Install { repo, s3_endpoint, s3_region, retail, work, version, cache_mb, rescan } => {
             let r = remote::Repo::parse(&repo, &remote::Opts { s3_endpoint, s3_region })?;

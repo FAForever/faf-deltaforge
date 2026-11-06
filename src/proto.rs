@@ -48,6 +48,9 @@ pub struct Manifest {
     /// retail archives (gamedata/<name>) the engine mounts in this version, in mount order
     pub mounted_retail: Vec<String>,
     pub entries: Vec<MEntry>,
+    /// intermediate nodes that recipe chains need (content that is not part of this version, e.g. earlier exe builds)
+    #[serde(default)]
+    pub aux: Vec<MEntry>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -188,6 +191,8 @@ struct Job {
     size: u64,
     loc: Loc,
     exe: bool,
+    /// exe only: also emit the retail-anchor recipes (otherwise only the previous-build chain)
+    anchor: bool,
     prev: Option<(String, Loc)>,
 }
 
@@ -220,7 +225,7 @@ struct Gate {
     mask: u64,
 }
 
-pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32, gc: &GateCfg) -> Result<()> {
+pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32, gc: &GateCfg, anchor_every: u32) -> Result<()> {
     let gate: Option<Gate> = if gc.enabled {
         eprintln!("building retail window index for the compliance gate (1/{}) ...", gc.mdiv);
         let ix = crate::compliance::build_index(baselines, roots, gc.mdiv)?;
@@ -307,6 +312,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut last: HashMap<String, (String, Loc)> = HashMap::new();
     let mut exe_hash: HashMap<usize, (String, u64)> = HashMap::new();
+    let mut n_exe = 0usize;
     for vp in &vplans {
         let vis: Vec<HashMap<String, String>> = retail.iter().map(|r| r.visible(&vp.mounted)).collect();
         let mut ents = vec![];
@@ -318,7 +324,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
             ents.push((path.clone(), h.clone(), it.size));
             if seen.insert((path.clone(), h.clone())) {
                 let prev = last.get(path).filter(|(p, _)| *p != h).cloned();
-                jobs.push(Job { crc: it.crc, path: path.clone(), hash: h.clone(), size: it.size, loc: Loc::Zip(*ri, it.zidx), exe: false, prev });
+                jobs.push(Job { crc: it.crc, path: path.clone(), hash: h.clone(), size: it.size, loc: Loc::Zip(*ri, it.zidx), exe: false, anchor: true, prev });
             }
             last.insert(path.clone(), (h, Loc::Zip(*ri, it.zidx)));
         }
@@ -336,7 +342,9 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
             ents.push((EXE_PATH.to_string(), h.clone(), size));
             if seen.insert((EXE_PATH.to_string(), h.clone())) {
                 let prev = last.get(EXE_PATH).filter(|(p, _)| *p != h).cloned();
-                jobs.push(Job { crc: 0, path: EXE_PATH.into(), hash: h.clone(), size, loc: Loc::File(name.clone()), exe: true, prev });
+                let anchor = prev.is_none() || (anchor_every > 0 && n_exe % anchor_every as usize == 0);
+                n_exe += 1;
+                jobs.push(Job { crc: 0, path: EXE_PATH.into(), hash: h.clone(), size, loc: Loc::File(name.clone()), exe: true, anchor, prev });
             }
             last.insert(EXE_PATH.into(), (h, Loc::File(name)));
         }
@@ -407,7 +415,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
             if j.exe {
                 // one bsdiff recipe per distinct retail exe (editions differ), plus previous build
                 let mut seen_src: HashSet<String> = HashSet::new();
-                for (e, r) in retail.iter().enumerate() {
+                for (e, r) in retail.iter().enumerate().filter(|_| j.anchor) {
                     let ex = r.entries.iter().find(|x| x.entry.is_none() && x.file == "bin/SupremeCommander.exe").ok_or_else(|| anyhow!("retail exe missing"))?;
                     if !seen_src.insert(ex.hash.clone()) {
                         continue;
@@ -523,15 +531,33 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
         println!("  overlay: {}", stat(false));
         println!("  exe:     {}", stat(true));
         println!("  recipes over budget (dropped): {}, report {}", over.len(), gc.report.display());
-        // every edition needs a recipe it can use with its own retail alone (the previous-version chain is optional)
+        // every edition needs a way to build each content from its own retail alone. Overlay recipes must
+        // use retail sources directly (no aux nodes are shipped for them); exe recipes may chain through
+        // earlier exe builds, which the manifest carries as aux nodes.
         let mut uncovered: Vec<String> = vec![];
-        for j in &jobs {
-            let rs = &table[&(j.path.clone(), j.hash.clone())];
-            for (e, r) in retail.iter().enumerate() {
-                if r.by_hash.contains_key(&j.hash) || rs.iter().any(|x| x.codec == "copy" || x.sources.iter().all(|h| r.by_hash.contains_key(h))) {
-                    continue;
+        for (e, r) in retail.iter().enumerate() {
+            let mut reach: HashSet<&String> = HashSet::new();
+            loop {
+                let mut grew = false;
+                for j in &jobs {
+                    if reach.contains(&j.hash) || r.by_hash.contains_key(&j.hash) {
+                        continue;
+                    }
+                    let rs = &table[&(j.path.clone(), j.hash.clone())];
+                    let ok = rs.iter().any(|x| x.codec == "copy" || x.sources.iter().all(|h| r.by_hash.contains_key(h) || (j.exe && reach.contains(h))));
+                    if ok {
+                        reach.insert(&j.hash);
+                        grew = true;
+                    }
                 }
-                uncovered.push(format!("{} {} (edition {e})", j.path, j.hash));
+                if !grew {
+                    break;
+                }
+            }
+            for j in &jobs {
+                if !reach.contains(&j.hash) && !r.by_hash.contains_key(&j.hash) {
+                    uncovered.push(format!("{} {} (edition {e})", j.path, j.hash));
+                }
             }
         }
         if !uncovered.is_empty() {
@@ -546,6 +572,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
     }
 
     // ---- pass 4: manifests
+    let exe_size: HashMap<String, u64> = jobs.iter().filter(|j| j.exe).map(|j| (j.hash.clone(), j.size)).collect();
     let mut index = vec![];
     for (vp, (v, ents)) in vplans.iter().zip(&entries_by_v) {
         let m = Manifest {
@@ -553,6 +580,27 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
             version: *v,
             mounted_retail: vp.mounted.clone(),
             entries: ents.iter().map(|(p, h, s)| MEntry { path: p.clone(), hash: h.clone(), size: *s, recipes: table[&(p.clone(), h.clone())].clone() }).collect(),
+            aux: {
+                // exe chain: every source that no edition's retail holds is an intermediate node
+                let mut aux: Vec<MEntry> = vec![];
+                if let Some((_, h, _)) = ents.iter().find(|(p, _, _)| p == EXE_PATH) {
+                    let mut seen_aux: HashSet<String> = HashSet::from([h.clone()]);
+                    let mut stack = vec![h.clone()];
+                    while let Some(cur) = stack.pop() {
+                        for r in &table[&(EXE_PATH.to_string(), cur)] {
+                            for src in &r.sources {
+                                if retail.iter().any(|x| x.by_hash.contains_key(src)) || !seen_aux.insert(src.clone()) {
+                                    continue;
+                                }
+                                let recipes = table.get(&(EXE_PATH.to_string(), src.clone())).ok_or_else(|| anyhow!("chain node {src} has no recipes"))?.clone();
+                                aux.push(MEntry { path: EXE_PATH.into(), hash: src.clone(), size: exe_size[src], recipes });
+                                stack.push(src.clone());
+                            }
+                        }
+                    }
+                }
+                aux
+            },
         };
         std::fs::write(repo.join("manifests").join(format!("{v}.json")), serde_json::to_vec(&m)?)?;
         println!("version {v}: {} entries, mounted retail {:?}", m.entries.len(), m.mounted_retail.len());
@@ -595,6 +643,111 @@ fn decode_zstd(blob: &[u8], prefix: Option<&[u8]>, size: usize) -> Result<Vec<u8
     Ok(out)
 }
 
+
+/// Client-side recipe graph: contents are nodes, a recipe builds one node from source nodes. A source is
+/// free if the client holds it (retail or content store), otherwise it has to be built by its own recipe.
+struct Resolver<'a> {
+    repo: &'a Repo,
+    retail: &'a Retail,
+    retail_root: &'a Path,
+    store: &'a Path,
+    nodes: HashMap<&'a str, &'a MEntry>,
+    n_copy: &'a AtomicUsize,
+    n_dl: &'a AtomicUsize,
+    dl_bytes: &'a AtomicU64,
+    n_hops: &'a AtomicUsize,
+}
+
+impl<'a> Resolver<'a> {
+    fn have(&self, h: &str) -> bool {
+        self.retail.by_hash.contains_key(h) || self.store.join(hexpart(h)).exists()
+    }
+
+    /// Download size of the cheapest way to get `h` (0 if held). None if no chain reaches held content.
+    fn cost(&self, h: &str, memo: &mut HashMap<String, Option<u64>>, visiting: &mut HashSet<String>) -> Option<u64> {
+        if self.have(h) {
+            return Some(0);
+        }
+        if let Some(c) = memo.get(h) {
+            return *c;
+        }
+        if !visiting.insert(h.to_string()) {
+            return None; // cycle
+        }
+        let best = self.nodes.get(h).and_then(|n| n.recipes.iter().filter_map(|r| self.recipe_cost(r, memo, visiting)).min());
+        visiting.remove(h);
+        memo.insert(h.to_string(), best);
+        best
+    }
+
+    fn recipe_cost(&self, r: &Recipe, memo: &mut HashMap<String, Option<u64>>, visiting: &mut HashSet<String>) -> Option<u64> {
+        let mut c = r.blob_size;
+        for s in &r.sources {
+            c += self.cost(s, memo, visiting)?;
+        }
+        Some(c)
+    }
+
+    /// Build the content of `h` (verified). Intermediate contents stay in memory and are not stored.
+    fn produce(&self, h: &str, path: &str) -> Result<Vec<u8>> {
+        self.produce_inner(h, path, &mut HashMap::new(), true)
+    }
+
+    fn produce_inner(&self, h: &str, path: &str, memo: &mut HashMap<String, Option<u64>>, top: bool) -> Result<Vec<u8>> {
+        let sp = self.store.join(hexpart(h));
+        if sp.exists() {
+            return Ok(std::fs::read(sp)?);
+        }
+        if self.retail.by_hash.contains_key(h) {
+            return self.retail.read(self.retail_root, h);
+        }
+        let node = self.nodes.get(h).ok_or_else(|| anyhow!("{path}: no usable recipe (content {h} unknown; verify your game files)"))?;
+        let r = node
+            .recipes
+            .iter()
+            .filter_map(|r| self.recipe_cost(r, memo, &mut HashSet::new()).map(|c| (c, r)))
+            .min_by_key(|x| x.0)
+            .map(|x| x.1)
+            .ok_or_else(|| anyhow!("{path}: no usable recipe (missing source content; verify your game files)"))?;
+        let mut srcs: Vec<Vec<u8>> = vec![];
+        for sh in &r.sources {
+            srcs.push(self.produce_inner(sh, path, memo, false)?);
+        }
+        let out = if r.codec == "copy" {
+            self.n_copy.fetch_add(1, Relaxed);
+            srcs.swap_remove(0)
+        } else {
+            let bh = r.blob.as_ref().ok_or_else(|| anyhow!("recipe without blob"))?;
+            let blob = self.repo.get(&format!("blobs/{}", hexpart(bh))).with_context(|| format!("blob {bh}"))?;
+            if &sha(&blob) != bh {
+                bail!("{path}: blob {bh} corrupt");
+            }
+            self.n_dl.fetch_add(1, Relaxed);
+            self.dl_bytes.fetch_add(blob.len() as u64, Relaxed);
+            match r.codec.as_str() {
+                "zstd" => decode_zstd(&blob, None, node.size as usize)?,
+                "zstd-patch" => {
+                    let dict: Vec<u8> = srcs.concat();
+                    decode_zstd(&blob, Some(&dict), node.size as usize)?
+                }
+                "bsdiff" => {
+                    let mut o = Vec::with_capacity(node.size as usize);
+                    qbsdiff::Bspatch::new(&blob)?.apply(&srcs[0], &mut o)?;
+                    o
+                }
+                c => bail!("unknown codec {c}"),
+            }
+        };
+        if sha(&out) != h {
+            bail!("{path}: result hash mismatch (codec {})", r.codec);
+        }
+        if !top {
+            self.n_hops.fetch_add(1, Relaxed); // an intermediate content built on the way, not stored
+        }
+        Ok(out)
+    }
+}
+
 pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache_mb: u64, rescan: bool) -> Result<()> {
     let t0 = std::time::Instant::now();
     let retail = load_retail_index(retail_root, work, rescan)?;
@@ -603,10 +756,13 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
     std::fs::create_dir_all(&store)?;
     let (n_store, n_copy, n_dl) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let dl_bytes = AtomicU64::new(0);
+    let n_hops = AtomicUsize::new(0);
     let in_store = |h: &str, size: u64| store.join(hexpart(h)).metadata().map_or(false, |m| m.len() == size);
     // same content at several paths is fetched once
     let mut seen_h: HashSet<&String> = HashSet::new();
     let uniq: Vec<&MEntry> = m.entries.iter().filter(|e| seen_h.insert(&e.hash)).collect();
+    let nodes: HashMap<&str, &MEntry> = m.entries.iter().chain(m.aux.iter()).map(|e| (e.hash.as_str(), e)).collect();
+    let ctx = Resolver { repo, retail: &retail, retail_root, store: &store, nodes, n_copy: &n_copy, n_dl: &n_dl, dl_bytes: &dl_bytes, n_hops: &n_hops };
     uniq.par_iter().try_for_each(|e| -> Result<()> {
         let sp = store.join(hexpart(&e.hash));
         if in_store(&e.hash, e.size) {
@@ -614,54 +770,9 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
             n_store.fetch_add(1, Relaxed);
             return Ok(());
         }
-        // cheapest recipe whose sources the client holds (retail entry or earlier store content)
-        let avail = |h: &String| retail.by_hash.contains_key(h) || store.join(hexpart(h)).exists();
-        let r = e
-            .recipes
-            .iter()
-            .filter(|r| r.sources.iter().all(avail))
-            .min_by_key(|r| r.blob_size)
-            .ok_or_else(|| anyhow!("{}: no usable recipe (missing source content; verify your game files)", e.path))?;
-        let src = |h: &String| -> Result<Vec<u8>> {
-            let p = store.join(hexpart(h));
-            if p.exists() {
-                Ok(std::fs::read(p)?)
-            } else {
-                retail.read(retail_root, h)
-            }
-        };
-        let out = if r.codec == "copy" {
-            n_copy.fetch_add(1, Relaxed);
-            src(&r.sources[0])?
-        } else {
-            let bh = r.blob.as_ref().ok_or_else(|| anyhow!("recipe without blob"))?;
-            let blob = repo.get(&format!("blobs/{}", hexpart(bh))).with_context(|| format!("blob {bh}"))?;
-            if &sha(&blob) != bh {
-                bail!("{}: blob {bh} corrupt", e.path);
-            }
-            n_dl.fetch_add(1, Relaxed);
-            dl_bytes.fetch_add(blob.len() as u64, Relaxed);
-            match r.codec.as_str() {
-                "zstd" => decode_zstd(&blob, None, e.size as usize)?,
-                "zstd-patch" => {
-                    let mut dict = vec![];
-                    for h in &r.sources {
-                        dict.extend(src(h)?);
-                    }
-                    decode_zstd(&blob, Some(&dict), e.size as usize)?
-                }
-                "bsdiff" => {
-                    let s = src(&r.sources[0])?;
-                    let mut o = Vec::with_capacity(e.size as usize);
-                    qbsdiff::Bspatch::new(&blob)?.apply(&s, &mut o)?;
-                    o
-                }
-                c => bail!("unknown codec {c}"),
-            }
-        };
-        if sha(&out) != e.hash {
-            bail!("{}: result hash mismatch (codec {})", e.path, r.codec);
-        }
+        // cheapest way to build this content from what the client holds, possibly through intermediate
+        // contents (recipe chains, e.g. earlier exe builds); only the final result is stored
+        let out = ctx.produce(&e.hash, &e.path)?;
         let tmp = store.join(format!("{}.tmp", hexpart(&e.hash)));
         std::fs::write(&tmp, &out)?;
         std::fs::rename(&tmp, &sp)?;
@@ -713,13 +824,14 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
         }
     }
     println!(
-        "installed {version} in {:.1}s: {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB); tree {}; store evicted {} files ({:.1} MB)",
+        "installed {version} in {:.1}s: {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {}; store evicted {} files ({:.1} MB)",
         t0.elapsed().as_secs_f64(),
         m.entries.len(),
         n_store.load(Relaxed),
         n_copy.load(Relaxed),
         n_dl.load(Relaxed),
         dl_bytes.load(Relaxed) as f64 / 1048576.0,
+        n_hops.load(Relaxed),
         tree.display(),
         evicted.0,
         evicted.1 as f64 / 1048576.0
