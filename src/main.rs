@@ -9,6 +9,7 @@ mod hiding;
 mod inventory;
 mod keyframes;
 mod manifest;
+mod proto;
 mod mountcheck;
 mod simulate;
 
@@ -141,6 +142,64 @@ enum Cmd {
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
     },
+    /// Prototype server: publish the given versions into a static repository (manifests + blobs).
+    Publish {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+        roots: Vec<PathBuf>,
+        #[arg(long, default_value = "out/derived_sources.csv")]
+        derived: PathBuf,
+        /// Repository directory to write
+        #[arg(long, default_value = "work/repo")]
+        repo: PathBuf,
+        /// Versions to publish, comma separated (each resolves to the files current at that version)
+        #[arg(long, value_delimiter = ',', required = true)]
+        versions: Vec<u32>,
+        #[arg(long, default_value_t = 10)]
+        level: i32,
+    },
+    /// Prototype client: build the tree for a version from a repository and a local retail install.
+    Install {
+        #[arg(long, default_value = "work/repo")]
+        repo: PathBuf,
+        /// Retail install root (read only)
+        #[arg(long)]
+        retail: PathBuf,
+        /// Work directory (index, content store, trees)
+        #[arg(long)]
+        work: PathBuf,
+        #[arg(long)]
+        version: u32,
+        /// Content store size limit in MB (0 = unlimited); least recently used unused content is evicted
+        #[arg(long, default_value_t = 0)]
+        cache_mb: u64,
+        #[arg(long)]
+        rescan: bool,
+    },
+    /// End-to-end check of an installed tree against the legacy FAF files.
+    Verify {
+        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+        dir: PathBuf,
+        #[arg(long, default_value = "data/updates_faf_files.csv")]
+        files_csv: PathBuf,
+        #[arg(long, default_value = "data/updates_faf.csv")]
+        logical_csv: PathBuf,
+        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+        baseline: Vec<PathBuf>,
+        #[arg(long)]
+        retail: PathBuf,
+        #[arg(long)]
+        work: PathBuf,
+        #[arg(long)]
+        version: u32,
+    },
     /// Exe analysis: FAF exe builds vs retail exe and vs previous build (zstd, bsdiff, leaks).
     Exe {
         #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
@@ -249,6 +308,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
         Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
         Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
+        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level } => proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level),
+        Cmd::Install { repo, retail, work, version, cache_mb, rescan } => proto::install(&repo, &retail, &work, version, cache_mb, rescan),
+        Cmd::Verify { dir, files_csv, logical_csv, baseline, retail, work, version } => proto::verify(&dir, &files_csv, &logical_csv, &baseline, &retail, &work, version),
         Cmd::Exe { dir, files_csv, baseline, roots, out, level, mdiv } => exe::run(&dir, &files_csv, &baseline, &roots, &out, level, mdiv),
         Cmd::Keyframes { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
             keyframes::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)

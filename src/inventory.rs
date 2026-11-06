@@ -82,6 +82,19 @@ fn scan_file(root: &Path, p: &Path) -> Result<Vec<Entry>> {
     }
 }
 
+pub fn scan_entries(root: &Path) -> Result<Vec<Entry>> {
+    let files: Vec<_> = WalkDir::new(root).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect();
+    let results: Vec<_> = files.par_iter().map(|p| scan_file(root, p)).collect();
+    let mut all = vec![];
+    for r in results {
+        if let Ok(v) = r {
+            all.extend(v);
+        }
+    }
+    all.sort_by(|a, b| (&a.file, &a.entry).cmp(&(&b.file, &b.entry)));
+    Ok(all)
+}
+
 pub fn scan(root: &Path, out: &Path) -> Result<()> {
     let files: Vec<_> = WalkDir::new(root)
         .into_iter()

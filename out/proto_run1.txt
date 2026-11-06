@@ -1,0 +1,16 @@
+== steam
+indexing retail install /home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance ...
+installed 3830 in 3.8s: 10591 entries (0 from store, 457 copied from retail, 9363 downloaded = 477.68 MB); tree work/c-steam/trees/3830; store evicted 0 files (0.0 MB)
+version 3830: 27301 engine-visible paths (12262 from FAF parts, 15039 retail-only): 27301 correct, 0 wrong/missing, 0 extra files in tree
+  exe ForgedAlliance.3830.exe: identical
+installed 3840 in 0.4s: 10791 entries (8747 from store, 1 copied from retail, 1294 downloaded = 16.60 MB); tree work/c-steam/trees/3840; store evicted 0 files (0.0 MB)
+version 3840: 27456 engine-visible paths (12468 from FAF parts, 14988 retail-only): 27456 correct, 0 wrong/missing, 0 extra files in tree
+  exe ForgedAlliance.3840.exe: identical
+== gog
+indexing retail install /home/christian/faf/faf-gog ...
+installed 3830 in 3.8s: 10591 entries (0 from store, 457 copied from retail, 9363 downloaded = 477.58 MB); tree work/c-gog/trees/3830; store evicted 0 files (0.0 MB)
+version 3830: 27301 engine-visible paths (12262 from FAF parts, 15039 retail-only): 27301 correct, 0 wrong/missing, 0 extra files in tree
+  exe ForgedAlliance.3830.exe: identical
+installed 3840 in 0.5s: 10791 entries (8747 from store, 1 copied from retail, 1294 downloaded = 16.50 MB); tree work/c-gog/trees/3840; store evicted 0 files (0.0 MB)
+version 3840: 27456 engine-visible paths (12468 from FAF parts, 14988 retail-only): 27456 correct, 0 wrong/missing, 0 extra files in tree
+  exe ForgedAlliance.3840.exe: identical

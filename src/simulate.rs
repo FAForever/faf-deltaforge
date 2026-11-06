@@ -16,6 +16,10 @@ fn wlog(n: usize) -> u32 {
 }
 
 pub(crate) fn zpatch(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<usize> {
+    Ok(zpatch_bytes(src, prefix, level)?.len())
+}
+
+pub(crate) fn zpatch_bytes(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<Vec<u8>> {
     let wl = wlog(src.len() + prefix.map_or(0, |p| p.len()));
     let level = if src.len() > (32 << 20) { level.min(9) } else { level };
     let mut c = CCtx::create();
@@ -38,7 +42,7 @@ pub(crate) fn zpatch(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<us
     if k != src.len() || out != src {
         return Err(anyhow!("patch roundtrip mismatch"));
     }
-    Ok(n)
+    Ok(dst)
 }
 
 pub(crate) fn read_zip_entry(p: &Path, entry: &str) -> Result<Vec<u8>> {

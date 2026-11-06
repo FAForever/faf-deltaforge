@@ -306,6 +306,29 @@ removed later; the others never existed there. So hiding needs no whiteout mecha
 **Still open.** Exact patch literals; HDiffPatch comparison; DDS compression of the new
 textures; retail-only files the engine no longer mounts (hiding).
 
+### 4.13 Prototype (one CLI: `publish`, `install`, `verify`)
+
+`publish --versions 3830,3838,3840` writes a static repository (`manifests/<v>.json`,
+`blobs/<sha256>`): per version the overlay entries (path, hash, size, recipes) and the list of
+mounted retail archives. Mount order and whitelists are taken from the version's `init_faf`, parts
+the engine never mounts are dropped, retail-identical entries are omitted per edition, recipes
+are `zstd` (FAF-authored), `zstd-patch` (retail sources as dictionary, optional previous version),
+`bsdiff` (exe: one per distinct retail exe, plus previous build) and `copy` (content already in
+retail at another path). `install --retail <root> --work <dir> --version V` indexes the retail
+install once, picks the cheapest recipe whose sources it holds, verifies blob and result
+hashes, fills a content store and hard-links a tree per version (`trees/V/`, `mounts.json`).
+It never modifies retail and never falls back to a full download of derived content (error:
+"verify your game files"). Cache: least recently used store content that the current version does
+not use is evicted above `--cache-mb`. `verify` rebuilds the engine-visible file set straight from
+the legacy zips and compares every path's hash, plus the exe.
+
+Results (`out/proto_*.txt`; Steam and GOG installs, versions 3689..3840): every checked version
+is byte-identical to the reference (27,456 engine-visible paths at 3840, 0 wrong, 0 missing, 0
+extra, exe identical). Fresh 3830: 478 MB, 3.8 s; update 3830 -> 3840: 16.6 MB (level 10, incl.
+exe); fresh 3720: 77 MB. Corrupt blobs and a missing retail source are rejected. Not done: HTTP
+transport, multi-hop chains in the client, keyframes, the compliance gate on literals,
+non-FAF-part files (init_faf.lua, dlls), and parallel-safe cache locking.
+
 ## 5. Test field (Rust)
 
 Goal: measure every assumption above with real data before building the product.

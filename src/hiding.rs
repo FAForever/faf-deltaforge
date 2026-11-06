@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::faf::{build, Model};
 use crate::inventory::Entry;
 
-fn scd_whitelist(text: &str) -> Option<HashSet<String>> {
+pub(crate) fn scd_whitelist(text: &str) -> Option<HashSet<String>> {
     let q = |l: &str| -> Vec<String> { l.split('"').skip(1).step_by(2).map(|s| s.to_lowercase()).collect() };
     if text.contains("allowedAssetsScd") {
         let mut s = HashSet::new();
@@ -28,7 +28,7 @@ fn scd_whitelist(text: &str) -> Option<HashSet<String>> {
     None
 }
 
-fn nx2_whitelist(text: &str) -> Option<HashSet<String>> {
+pub(crate) fn nx2_whitelist(text: &str) -> Option<HashSet<String>> {
     let q = |l: &str| -> Vec<String> { l.split('"').skip(1).step_by(2).map(|s| s.to_lowercase()).collect() };
     if text.contains("allowedAssetsNxy") {
         return Some(text.lines().map(|l| l.trim_start()).filter(|t| t.starts_with("allowedAssetsNxy[") && t.contains("= true")).flat_map(|t| q(t)).collect());
