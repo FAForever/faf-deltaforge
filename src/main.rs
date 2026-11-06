@@ -12,6 +12,7 @@ mod manifest;
 mod proto;
 mod remote;
 mod mountcheck;
+mod sign;
 mod simulate;
 
 use clap::{Parser, Subcommand};
@@ -184,6 +185,15 @@ enum Cmd {
         /// others chain from the previous build; 1 = every build is an anchor, the old behaviour)
         #[arg(long, default_value_t = 0)]
         exe_anchor_every: u32,
+        /// Release signing key (hex file from `keygen`); without it index.json is unsigned
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// Repository id, bound into keys.json and index.json
+        #[arg(long, default_value = "faf")]
+        repo_id: String,
+        /// Validity of index.json; the publisher has to re-sign before it expires
+        #[arg(long, default_value_t = 30)]
+        index_valid_days: u64,
         /// Where the gate writes its per-recipe leak list
         #[arg(long, default_value = "out/leak_gate.csv")]
         leak_report: PathBuf,
@@ -198,6 +208,12 @@ enum Cmd {
         s3_endpoint: Option<String>,
         #[arg(long)]
         s3_region: Option<String>,
+        /// Trusted root public key (hex or file); the repository's signatures are verified against it
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Install without verifying signatures (development only)
+        #[arg(long)]
+        insecure: bool,
         /// Retail install root (read only)
         #[arg(long)]
         retail: PathBuf,
@@ -211,6 +227,25 @@ enum Cmd {
         cache_mb: u64,
         #[arg(long)]
         rescan: bool,
+    },
+    /// Generate an Ed25519 key pair: <OUT>.key (secret) and <OUT>.pub (public). Use one for the root, one for releases.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Root key signs keys.json: the release public keys that may sign index.json.
+    Delegate {
+        #[arg(long)]
+        root_key: PathBuf,
+        /// Release public key (hex or file), repeatable
+        #[arg(long, required = true)]
+        release_pub: Vec<String>,
+        #[arg(long, default_value = "faf")]
+        repo_id: String,
+        #[arg(long, default_value_t = 365)]
+        valid_days: u64,
+        #[arg(long, default_value = "work/repo/keys.json")]
+        out: PathBuf,
     },
     /// Upload a local repository directory to s3://bucket/prefix (or another directory).
     Push {
@@ -348,14 +383,22 @@ fn main() -> anyhow::Result<()> {
         Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
         Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
         Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
-        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level, max_leak, max_leak_exe, leak_mdiv, no_leak_gate, allow_leak_violations, exe_anchor_every, leak_report } => {
+        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level, max_leak, max_leak_exe, leak_mdiv, no_leak_gate, allow_leak_violations, exe_anchor_every, sign_key, repo_id, index_valid_days, leak_report } => {
             let gc = proto::GateCfg { enabled: !no_leak_gate, mdiv: leak_mdiv, max_leak, max_leak_exe, allow_violations: allow_leak_violations, report: leak_report };
-            proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level, &gc, exe_anchor_every)
+            proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level, &gc, exe_anchor_every, &proto::SignCfg { key: sign_key, repo_id, valid_days: index_valid_days })
         }
-        Cmd::Install { repo, s3_endpoint, s3_region, retail, work, version, cache_mb, rescan } => {
+        Cmd::Install { repo, s3_endpoint, s3_region, pubkey, insecure, retail, work, version, cache_mb, rescan } => {
             let r = remote::Repo::parse(&repo, &remote::Opts { s3_endpoint, s3_region })?;
-            proto::install(&r, &retail, &work, version, cache_mb, rescan)
+            let pk = match (&pubkey, insecure) {
+                (Some(p), false) => Some(sign::load_public_key(p)?),
+                (None, true) => None,
+                (Some(_), true) => anyhow::bail!("--pubkey and --insecure exclude each other"),
+                (None, false) => anyhow::bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
+            };
+            proto::install(&r, &retail, &work, version, cache_mb, rescan, pk.as_ref())
         }
+        Cmd::Keygen { out } => sign::keygen(&out),
+        Cmd::Delegate { root_key, release_pub, repo_id, valid_days, out } => sign::delegate(&root_key, &release_pub, &repo_id, valid_days, &out),
         Cmd::Push { from, to, s3_endpoint, s3_region } => proto::push(&from, &remote::Repo::parse(&to, &remote::Opts { s3_endpoint, s3_region })?),
         Cmd::Verify { dir, files_csv, logical_csv, baseline, retail, work, version } => proto::verify(&dir, &files_csv, &logical_csv, &baseline, &retail, &work, version),
         Cmd::Exe { dir, files_csv, baseline, roots, out, level, mdiv } => exe::run(&dir, &files_csv, &baseline, &roots, &out, level, mdiv),

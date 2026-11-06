@@ -380,6 +380,27 @@ is chain-aware for the exe. Not done: chains for overlay content (e.g. previous-
 whose previous content the client does not hold), parallel duplicate work when an entry's source is
 another entry that is not stored yet.
 
+Signing (`src/sign.rs`, Ed25519): two levels. A root key (offline; its public key is given to the
+client with `--pubkey`) signs `keys.json`, the list of release public keys that may sign, with repo
+id and expiry (`delegate`). A release key signs `index.json`: repo id, sequence (unix seconds at
+publish), issued/expires, and the SHA-256 and size of every published manifest (`publish --sign-key`;
+`--index-valid-days`, default 30; publish merges earlier versions into the index). Manifests need no
+signature of their own (their hash is in the signed index) and blobs none (hashes in the manifest).
+Both files are envelopes `{payload, key?, sig}` where `payload` is the exact signed JSON text, so no
+canonicalisation is involved. `install` requires `--pubkey` (or an explicit `--insecure`) and
+refuses: bad signatures, release keys the root has not delegated, expired keys.json or index.json,
+a repo id that differs between the two, a sequence lower than the highest this client saw
+(`<work>/trust.json`), a manifest whose hash or size differs from the index, and a manifest whose
+version differs from the one requested. `keygen` writes `<out>.key` (mode 0600) and `<out>.pub`.
+`push` uploads keys.json before index.json. Tests: `out/signing_tests.txt` (9 attack scenarios, all
+rejected as intended) and the full history signed and verified on both editions. Limits, as designed:
+a stolen release key can sign anything until the root re-delegates without it (the client does not
+yet have a revocation list beyond keys.json expiry and replacement); a client that never saw a newer
+index cannot detect rollback, only the expiry limits it; the root public key is the trust anchor and
+must ship with the client; a compromised publisher is out of scope. Not done: root key rotation
+(a new root needs a new client), threshold signatures, signing of the legacy unsigned `--insecure`
+path.
+
 Transport (`src/remote.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
 `s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
 Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and

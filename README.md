@@ -48,8 +48,13 @@ Version resolution: FAF version N uses, for each logical file (fileId), the row 
 ## The prototype: publish, push, install, verify
 
 ```
+# 0. One-time: root key (keep offline) and release key; the root key delegates the release key
+deltaforge-nx keygen --out keys/root
+deltaforge-nx keygen --out keys/release
+deltaforge-nx delegate --root-key keys/root.key --release-pub keys/release.pub --out work/repo/keys.json
+
 # 1. Server side: build a static repository for some versions (needs retail + legacy files)
-deltaforge-nx publish --repo work/repo --versions 3830,3838,3840 [--level 10]
+deltaforge-nx publish --repo work/repo --versions 3830,3838,3840 --sign-key keys/release.key [--level 10]
 
 # 2. Optional: upload it to an S3-compatible bucket
 export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
@@ -57,7 +62,7 @@ deltaforge-nx push --from work/repo --to s3://bucket/prefix --s3-endpoint https:
 
 # 3. Client side: build the tree for a version from a repository and a local retail install
 deltaforge-nx install --repo <dir | https://host/base | s3://bucket/prefix> \
-    --retail <retail root> --work <work dir> --version 3840 [--cache-mb N] [--s3-endpoint URL]
+    --pubkey keys/root.pub --retail <retail root> --work <work dir> --version 3840 [--cache-mb N] [--s3-endpoint URL]
 
 # 4. Check an installed tree against the legacy FAF files
 deltaforge-nx verify --retail <retail root> --work <work dir> --version 3840
@@ -85,6 +90,13 @@ over `--max-leak` (default 65536 B, overlay) or `--max-leak-exe` (default 1 MiB,
 not published, and publish fails if an edition would be left without a usable recipe unless
 `--allow-leak-violations` is given. The per-recipe list goes to `--leak-report` (`out/leak_gate.csv`).
 The budgets are placeholders until counsel sets them.
+
+**Signing.** Two Ed25519 levels: the root key signs `keys.json` (the release keys allowed to sign), a
+release key signs `index.json` (repo id, sequence, expiry, SHA-256 of every manifest). `install`
+requires `--pubkey <root public key>` (or `--insecure` for development) and rejects bad or missing
+signatures, undelegated keys, expired files, a different repo id, a lower sequence than it has seen
+(rollback) and manifests that do not match the index. The index expires after `--index-valid-days`
+(default 30) and must be re-signed by publishing again. Details and limits: DESIGN-NEXT.md 4.13.
 
 **`push`**. Uploads blobs first (skipping those already present), then manifests, then `index.json`, so
 a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
@@ -129,7 +141,7 @@ Every checked install is byte-identical to the legacy reference (27,456 engine-v
 
 ### Not done yet
 
-Manifest signing, keyframes, chains for overlay content (the exe has multi-hop chains), exact patch literals (the gate is a lower bound), non-FAF-part files (`init_faf.lua`, DLLs), cache locking across concurrent
+Root key rotation and revocation, keyframes, chains for overlay content (the exe has multi-hop chains), exact patch literals (the gate is a lower bound), non-FAF-part files (`init_faf.lua`, DLLs), cache locking across concurrent
 installs, resume of partial downloads, and testing against real AWS. See DESIGN-NEXT.md 4.13.
 
 ## Measurement commands

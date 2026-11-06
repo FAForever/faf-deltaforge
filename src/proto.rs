@@ -218,6 +218,13 @@ pub struct GateCfg {
     pub report: PathBuf,
 }
 
+pub struct SignCfg {
+    /// release signing key (hex file); None = write an unsigned index (clients must use --insecure)
+    pub key: Option<PathBuf>,
+    pub repo_id: String,
+    pub valid_days: u64,
+}
+
 struct Gate {
     keys: Vec<u64>,
     ids: Vec<u32>,
@@ -225,7 +232,7 @@ struct Gate {
     mask: u64,
 }
 
-pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32, gc: &GateCfg, anchor_every: u32) -> Result<()> {
+pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32, gc: &GateCfg, anchor_every: u32, sc: &SignCfg) -> Result<()> {
     let gate: Option<Gate> = if gc.enabled {
         eprintln!("building retail window index for the compliance gate (1/{}) ...", gc.mdiv);
         let ix = crate::compliance::build_index(baselines, roots, gc.mdiv)?;
@@ -574,6 +581,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
     // ---- pass 4: manifests
     let exe_size: HashMap<String, u64> = jobs.iter().filter(|j| j.exe).map(|j| (j.hash.clone(), j.size)).collect();
     let mut index = vec![];
+    let mut signed_entries: std::collections::BTreeMap<String, crate::sign::IndexEntry> = Default::default();
     for (vp, (v, ents)) in vplans.iter().zip(&entries_by_v) {
         let m = Manifest {
             format: 1,
@@ -602,11 +610,23 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                 aux
             },
         };
-        std::fs::write(repo.join("manifests").join(format!("{v}.json")), serde_json::to_vec(&m)?)?;
+        let mb = serde_json::to_vec(&m)?;
+        std::fs::write(repo.join("manifests").join(format!("{v}.json")), &mb)?;
+        signed_entries.insert(v.to_string(), crate::sign::IndexEntry { sha256: crate::sign::sha_hex(&mb), size: mb.len() as u64 });
         println!("version {v}: {} entries, mounted retail {:?}", m.entries.len(), m.mounted_retail.len());
         index.push(*v);
     }
-    std::fs::write(repo.join("index.json"), serde_json::to_vec(&index)?)?;
+    match &sc.key {
+        Some(kp) => {
+            let sk = crate::sign::load_signing_key(kp)?;
+            let p = crate::sign::make_index(repo, &sk, &sc.repo_id, sc.valid_days, signed_entries)?;
+            println!("signed index.json: repo '{}', sequence {}, {} versions, valid {} days", p.repo_id, p.sequence, p.versions.len(), sc.valid_days);
+        }
+        None => {
+            std::fs::write(repo.join("index.json"), serde_json::to_vec(&index)?)?;
+            println!("index.json is UNSIGNED (no --sign-key); clients need --insecure");
+        }
+    }
     println!("repository {}: {} versions, {:.1} MB of new blobs", repo.display(), index.len(), blob_bytes.load(Relaxed) as f64 / 1048576.0);
     Ok(())
 }
@@ -748,10 +768,25 @@ impl<'a> Resolver<'a> {
     }
 }
 
-pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache_mb: u64, rescan: bool) -> Result<()> {
+pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache_mb: u64, rescan: bool, root_pub: Option<&ed25519_dalek::VerifyingKey>) -> Result<()> {
     let t0 = std::time::Instant::now();
     let retail = load_retail_index(retail_root, work, rescan)?;
-    let m: Manifest = serde_json::from_slice(&repo.get(&format!("manifests/{version}.json")).with_context(|| format!("version {version} is not published in {}", repo.describe()))?)?;
+    let mbytes = repo.get(&format!("manifests/{version}.json")).with_context(|| format!("version {version} is not published in {}", repo.describe()))?;
+    match root_pub {
+        Some(pk) => {
+            let idx = crate::sign::verify_index(repo, pk, work)?;
+            let e = idx.versions.get(&version.to_string()).ok_or_else(|| anyhow!("version {version} is not listed in the signed index"))?;
+            if crate::sign::sha_hex(&mbytes) != e.sha256 || mbytes.len() as u64 != e.size {
+                bail!("manifest {version}.json does not match the signed index (tampered or stale)");
+            }
+            eprintln!("signature ok: repo '{}', index sequence {}", idx.repo_id, idx.sequence);
+        }
+        None => eprintln!("WARNING: --insecure, the repository is not verified"),
+    }
+    let m: Manifest = serde_json::from_slice(&mbytes)?;
+    if m.version != version {
+        bail!("manifest says version {} but {version} was requested", m.version);
+    }
     let store = work.join("store");
     std::fs::create_dir_all(&store)?;
     let (n_store, n_copy, n_dl) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
@@ -949,6 +984,9 @@ pub fn push(from: &Path, to: &Repo) -> Result<()> {
     })?;
     for p in list("manifests")? {
         to.put(&format!("manifests/{}", p.file_name().unwrap().to_string_lossy()), &std::fs::read(&p)?)?;
+    }
+    if from.join("keys.json").exists() {
+        to.put("keys.json", &std::fs::read(from.join("keys.json"))?)?;
     }
     to.put("index.json", &std::fs::read(from.join("index.json"))?)?;
     println!("pushed {} blobs ({:.1} MB), {} already present", up.load(Relaxed), bytes.load(Relaxed) as f64 / 1048576.0, skip.load(Relaxed));

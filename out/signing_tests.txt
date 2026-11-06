@@ -1,0 +1,15 @@
+Signing scenarios (Steam client, 3 versions, local directory repository unless noted; messages are the client's)
+1  valid signed repo, --pubkey root.pub                       -> signature ok, installed, byte-identical (also via mock S3 incl. keys.json)
+2  manifest 3840.json modified (extra mounted archive)       -> Error: manifest 3840.json does not match the signed index (tampered or stale)
+3  index.json payload modified                               -> Error: index.json: signature does not verify
+4  wrong root public key                                     -> Error: keys.json: not signed by the trusted root key
+5  index signed by a key the root did not delegate           -> Error: index.json is signed by <key>, which the root key has not delegated
+6  attacker adds own release key to keys.json                -> Error: keys.json: not signed by the trusted root key
+7  --insecure on a signed repo                               -> WARNING, installs (development only)
+   no --pubkey and no --insecure                             -> Error: give the trusted root public key with --pubkey <hex|file> ...
+8  genuinely signed OLD index served to a client that has seen a newer one
+                                                              -> Error: rollback: index sequence 1794002187 is older than the 1794002278 this client has already seen
+   (a client that never saw the newer index cannot detect this; the expiry limits that window)
+9  index.json expired (published with --index-valid-days 0)  -> Error: index.json expired 2 s ago (the publisher must re-sign it)
+Full history: 197 versions published signed (sequence 1794002588), installed in order on both editions with --pubkey: 197/197 byte-identical each.
+Unit tests: RFC 8032 test vector 1, sign/verify roundtrip, tamper detection.
