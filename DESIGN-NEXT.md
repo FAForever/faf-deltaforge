@@ -329,6 +329,15 @@ exe); fresh 3720: 77 MB. Corrupt blobs and a missing retail source are rejected.
 multi-hop chains in the client, keyframes, the compliance gate on literals,
 non-FAF-part files (init_faf.lua, dlls), and parallel-safe cache locking.
 
+Full history (`out/proto_publish_all.txt`, `out/verify_all_{steam,gog}.txt`): all 197 versions with
+rows, 3608..3840, published into one repository (1,002 MB of blobs) and installed in ascending
+order on both editions. Every version verifies byte-identical (197/197 on Steam, 197/197 on GOG,
+exe identical each time). Walking all 197 versions in sequence downloads 661 MB in total on Steam,
+less than one fresh 3840 (478 MB) plus the intermediate steps would suggest only because patches
+are small; the unlimited content store ends at 5.0 GB. Caveat: `verify` shares `plan()` with
+`publish`, so a wrong mount-order assumption would not show up here (that is what `mount-check`
+covers). Versions without a row equal the previous version, and version 1 (pre-3608) is not covered.
+
 Transport (`src/remote.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
 `s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
 Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and
