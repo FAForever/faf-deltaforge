@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use crate::faf::{build, Class, Item, Model};
 use crate::hiding::{nx2_whitelist, scd_whitelist};
 use crate::inventory::Entry;
+use crate::remote::Repo;
 use crate::simulate::{load_extra, read_zip_entry, read_zip_idx, zpatch_bytes};
 
 const EXE_PATH: &str = "bin/forgedalliance.exe";
@@ -445,11 +446,10 @@ fn decode_zstd(blob: &[u8], prefix: Option<&[u8]>, size: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-pub fn install(repo: &Path, retail_root: &Path, work: &Path, version: u32, cache_mb: u64, rescan: bool) -> Result<()> {
+pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache_mb: u64, rescan: bool) -> Result<()> {
     let t0 = std::time::Instant::now();
     let retail = load_retail_index(retail_root, work, rescan)?;
-    let mp = repo.join("manifests").join(format!("{version}.json"));
-    let m: Manifest = serde_json::from_slice(&std::fs::read(&mp).with_context(|| format!("version {version} is not published ({})", mp.display()))?)?;
+    let m: Manifest = serde_json::from_slice(&repo.get(&format!("manifests/{version}.json")).with_context(|| format!("version {version} is not published in {}", repo.describe()))?)?;
     let store = work.join("store");
     std::fs::create_dir_all(&store)?;
     let (n_store, n_copy, n_dl) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
@@ -486,7 +486,7 @@ pub fn install(repo: &Path, retail_root: &Path, work: &Path, version: u32, cache
             src(&r.sources[0])?
         } else {
             let bh = r.blob.as_ref().ok_or_else(|| anyhow!("recipe without blob"))?;
-            let blob = std::fs::read(repo.join("blobs").join(hexpart(bh))).with_context(|| format!("blob {bh}"))?;
+            let blob = repo.get(&format!("blobs/{}", hexpart(bh))).with_context(|| format!("blob {bh}"))?;
             if &sha(&blob) != bh {
                 bail!("{}: blob {bh} corrupt", e.path);
             }
@@ -664,5 +664,32 @@ pub fn verify(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pat
     if !bad.is_empty() || !extra.is_empty() {
         bail!("verification failed");
     }
+    Ok(())
+}
+
+/// Upload a local repository directory to another repository (s3:// or directory). Blobs first (skipping
+/// those already there), then manifests, then index.json, so a reader never sees a manifest without its blobs.
+pub fn push(from: &Path, to: &Repo) -> Result<()> {
+    let list = |d: &str| -> Result<Vec<PathBuf>> { Ok(std::fs::read_dir(from.join(d))?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file()).collect()) };
+    let blobs = list("blobs")?;
+    let (up, skip, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0));
+    eprintln!("pushing {} blobs to {} ...", blobs.len(), to.describe());
+    blobs.par_iter().try_for_each(|p| -> Result<()> {
+        let key = format!("blobs/{}", p.file_name().unwrap().to_string_lossy());
+        if to.exists(&key)? {
+            skip.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        let data = std::fs::read(p)?;
+        to.put(&key, &data)?;
+        bytes.fetch_add(data.len() as u64, Relaxed);
+        up.fetch_add(1, Relaxed);
+        Ok(())
+    })?;
+    for p in list("manifests")? {
+        to.put(&format!("manifests/{}", p.file_name().unwrap().to_string_lossy()), &std::fs::read(&p)?)?;
+    }
+    to.put("index.json", &std::fs::read(from.join("index.json"))?)?;
+    println!("pushed {} blobs ({:.1} MB), {} already present", up.load(Relaxed), bytes.load(Relaxed) as f64 / 1048576.0, skip.load(Relaxed));
     Ok(())
 }

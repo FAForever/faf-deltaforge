@@ -1,0 +1,262 @@
+//! Repository access: local directory, plain HTTP(S) and S3-compatible object storage.
+//!
+//! A repository is just `index.json`, `manifests/<v>.json` and `blobs/<hex>`, so a transport only needs
+//! get / exists / put by key. S3 uses path-style URLs (`<endpoint>/<bucket>/<prefix>/<key>`) and AWS
+//! Signature V4 when credentials are present (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, optional
+//! AWS_SESSION_TOKEN); without credentials requests are anonymous (public bucket).
+use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct S3 {
+    endpoint: String, // scheme://host[:port], no trailing slash
+    host: String,
+    bucket: String,
+    prefix: String, // "" or "a/b" (no slashes at the ends)
+    region: String,
+    creds: Option<(String, String, Option<String>)>,
+}
+
+#[derive(Clone)]
+pub enum Repo {
+    Local(PathBuf),
+    Http { base: String },
+    S3(S3),
+}
+
+pub struct Opts {
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+}
+
+impl Repo {
+    /// `path`, `http(s)://host/base`, or `s3://bucket/prefix`.
+    pub fn parse(spec: &str, o: &Opts) -> Result<Repo> {
+        if let Some(rest) = spec.strip_prefix("s3://") {
+            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+            if bucket.is_empty() {
+                bail!("s3 url needs a bucket: s3://bucket/prefix");
+            }
+            let region = o.s3_region.clone().or_else(|| std::env::var("AWS_REGION").ok()).or_else(|| std::env::var("AWS_DEFAULT_REGION").ok()).unwrap_or_else(|| "us-east-1".into());
+            let endpoint = o
+                .s3_endpoint
+                .clone()
+                .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
+                .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+            let endpoint = endpoint.trim_end_matches('/').to_string();
+            let host = endpoint.split_once("://").map_or(endpoint.as_str(), |x| x.1).to_string();
+            let creds = match (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY")) {
+                (Ok(a), Ok(s)) if !a.is_empty() => Some((a, s, std::env::var("AWS_SESSION_TOKEN").ok().filter(|t| !t.is_empty()))),
+                _ => None,
+            };
+            Ok(Repo::S3(S3 { endpoint, host, bucket: bucket.to_string(), prefix: prefix.trim_matches('/').to_string(), region, creds }))
+        } else if spec.starts_with("http://") || spec.starts_with("https://") {
+            Ok(Repo::Http { base: spec.trim_end_matches('/').to_string() })
+        } else {
+            Ok(Repo::Local(PathBuf::from(spec)))
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Repo::Local(p) => p.display().to_string(),
+            Repo::Http { base } => base.clone(),
+            Repo::S3(s) => format!("s3://{}/{} via {} ({})", s.bucket, s.prefix, s.endpoint, if s.creds.is_some() { "signed" } else { "anonymous" }),
+        }
+    }
+
+    /// Fetch one object. A missing object is an error whose message contains "not found".
+    pub fn get(&self, key: &str) -> Result<Vec<u8>> {
+        match self {
+            Repo::Local(p) => std::fs::read(p.join(key)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { anyhow!("not found: {key}") } else { e.into() }),
+            Repo::Http { base } => http("GET", &format!("{base}/{key}"), &[], None).map(|r| r.1),
+            Repo::S3(s) => s.request("GET", key, None).map(|r| r.1),
+        }
+    }
+
+    pub fn exists(&self, key: &str) -> Result<bool> {
+        let r = match self {
+            Repo::Local(p) => return Ok(p.join(key).exists()),
+            Repo::Http { base } => http("HEAD", &format!("{base}/{key}"), &[], None),
+            Repo::S3(s) => s.request("HEAD", key, None),
+        };
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e.to_string().contains("not found") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        match self {
+            Repo::Local(p) => {
+                let f = p.join(key);
+                std::fs::create_dir_all(f.parent().unwrap())?;
+                let tmp = f.with_extension("part");
+                std::fs::write(&tmp, data)?;
+                std::fs::rename(tmp, f)?;
+                Ok(())
+            }
+            Repo::Http { .. } => bail!("uploading to a plain http repository is not supported (use s3:// or a directory)"),
+            Repo::S3(s) => s.request("PUT", key, Some(data)).map(|_| ()),
+        }
+    }
+}
+
+/// One shared agent so connections are pooled (keep-alive) across the parallel downloads.
+fn agent() -> ureq::Agent {
+    static A: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    A.get_or_init(new_agent).clone()
+}
+
+fn new_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).timeout_connect(Some(Duration::from_secs(15))).timeout_global(Some(Duration::from_secs(600))).build())
+}
+
+/// One request with retries on network errors and 5xx/429. Returns (status, body).
+fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+    let ag = agent();
+    let mut last = anyhow!("no attempt");
+    for attempt in 0..5u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 * (1 << attempt)));
+        }
+        let res = (|| -> Result<(u16, Vec<u8>)> {
+            let mut resp = match method {
+                "GET" => apply(ag.get(url), headers).call()?,
+                "HEAD" => apply(ag.head(url), headers).call()?,
+                "PUT" => apply(ag.put(url), headers).send(body.unwrap_or(&[]))?,
+                m => bail!("method {m}"),
+            };
+            let st = resp.status().as_u16();
+            let data = if method == "HEAD" { vec![] } else { resp.body_mut().with_config().limit(u64::MAX).read_to_vec()? };
+            Ok((st, data))
+        })();
+        match res {
+            Ok((st, d)) if (200..300).contains(&st) => return Ok((st, d)),
+            Ok((404, _)) if method != "PUT" => bail!("not found: {url}"),
+            Ok((st, d)) if st == 429 || st >= 500 => last = anyhow!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(200)])),
+            Ok((st, d)) => bail!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(300)])),
+            Err(e) => last = anyhow!("{method} {url}: {e}"),
+        }
+    }
+    Err(last).context("giving up after retries")
+}
+
+fn apply<B>(mut r: ureq::RequestBuilder<B>, headers: &[(String, String)]) -> ureq::RequestBuilder<B> {
+    for (k, v) in headers {
+        r = r.header(k.as_str(), v.as_str());
+    }
+    r
+}
+
+impl S3 {
+    fn request(&self, method: &str, key: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+        let path = if self.prefix.is_empty() { format!("/{}/{}", self.bucket, key) } else { format!("/{}/{}/{}", self.bucket, self.prefix, key) };
+        let url = format!("{}{}", self.endpoint, encode_path(&path));
+        let headers = match &self.creds {
+            None => vec![],
+            Some((ak, sk, tok)) => sign(method, &self.host, &encode_path(&path), &self.region, ak, sk, tok.as_deref(), body.unwrap_or(&[]), &amz_now()),
+        };
+        http(method, &url, &headers, body)
+    }
+}
+
+fn encode_path(p: &str) -> String {
+    let mut o = String::new();
+    for b in p.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hmac(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut k = if key.len() > 64 { Sha256::digest(key).to_vec() } else { key.to_vec() };
+    k.resize(64, 0);
+    let mut inner = Sha256::new();
+    inner.update(k.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(k.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>());
+    outer.update(inner.finalize());
+    outer.finalize().to_vec()
+}
+
+/// "YYYYMMDDTHHMMSSZ" for the current time (UTC).
+fn amz_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    amz_time(secs)
+}
+
+fn amz_time(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // civil from days (Howard Hinnant)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// AWS Signature V4 headers for an S3 request without query string.
+#[allow(clippy::too_many_arguments)]
+fn sign(method: &str, host: &str, canon_path: &str, region: &str, ak: &str, sk: &str, token: Option<&str>, body: &[u8], now: &str) -> Vec<(String, String)> {
+    let date = &now[..8];
+    let payload = hex(&Sha256::digest(body));
+    let mut hdrs: Vec<(String, String)> = vec![("host".into(), host.into()), ("x-amz-content-sha256".into(), payload.clone()), ("x-amz-date".into(), now.into())];
+    if let Some(t) = token {
+        hdrs.push(("x-amz-security-token".into(), t.into()));
+    }
+    hdrs.sort();
+    let canon_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed = hdrs.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(";");
+    let creq = format!("{method}\n{canon_path}\n\n{canon_headers}\n{signed}\n{payload}");
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let sts = format!("AWS4-HMAC-SHA256\n{now}\n{scope}\n{}", hex(&Sha256::digest(creq.as_bytes())));
+    let k = hmac(&hmac(&hmac(&hmac(format!("AWS4{sk}").as_bytes(), date.as_bytes()), region.as_bytes()), b"s3"), b"aws4_request");
+    let sig = hex(&hmac(&k, sts.as_bytes()));
+    let mut out: Vec<(String, String)> = hdrs.into_iter().filter(|h| h.0 != "host").collect();
+    out.push(("authorization".into(), format!("AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed}, Signature={sig}")));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Example from the AWS S3 SigV4 documentation: GET /test.txt with Range, AKIAIOSFODNN7EXAMPLE, 20130524.
+    // We sign without the range header, so check the primitives instead: HMAC and the time format.
+    #[test]
+    fn hmac_rfc4231_case2() {
+        assert_eq!(hex(&hmac(b"Jefe", b"what do ya want for nothing?")), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn time_format() {
+        assert_eq!(amz_time(1369353600), "20130524T000000Z");
+        assert_eq!(amz_time(1709210096), "20240229T123456Z");
+    }
+
+    #[test]
+    fn signing_key_aws_example() {
+        // AWS documentation: signing key for wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY, 20130524, us-east-1, s3
+        let k = hmac(&hmac(&hmac(&hmac(b"AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", b"20130524"), b"us-east-1"), b"s3"), b"aws4_request");
+        let sts = "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972";
+        assert_eq!(hex(&hmac(&k, sts.as_bytes())), "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
+    }
+}

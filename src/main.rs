@@ -10,6 +10,7 @@ mod inventory;
 mod keyframes;
 mod manifest;
 mod proto;
+mod remote;
 mod mountcheck;
 mod simulate;
 
@@ -167,8 +168,14 @@ enum Cmd {
     },
     /// Prototype client: build the tree for a version from a repository and a local retail install.
     Install {
+        /// Repository: directory, http(s)://host/base, or s3://bucket/prefix
         #[arg(long, default_value = "work/repo")]
-        repo: PathBuf,
+        repo: String,
+        /// S3-compatible endpoint (default: $AWS_ENDPOINT_URL or AWS); credentials from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, anonymous without
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        #[arg(long)]
+        s3_region: Option<String>,
         /// Retail install root (read only)
         #[arg(long)]
         retail: PathBuf,
@@ -182,6 +189,17 @@ enum Cmd {
         cache_mb: u64,
         #[arg(long)]
         rescan: bool,
+    },
+    /// Upload a local repository directory to s3://bucket/prefix (or another directory).
+    Push {
+        #[arg(long, default_value = "work/repo")]
+        from: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        #[arg(long)]
+        s3_region: Option<String>,
     },
     /// End-to-end check of an installed tree against the legacy FAF files.
     Verify {
@@ -309,7 +327,11 @@ fn main() -> anyhow::Result<()> {
         Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
         Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
         Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level } => proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level),
-        Cmd::Install { repo, retail, work, version, cache_mb, rescan } => proto::install(&repo, &retail, &work, version, cache_mb, rescan),
+        Cmd::Install { repo, s3_endpoint, s3_region, retail, work, version, cache_mb, rescan } => {
+            let r = remote::Repo::parse(&repo, &remote::Opts { s3_endpoint, s3_region })?;
+            proto::install(&r, &retail, &work, version, cache_mb, rescan)
+        }
+        Cmd::Push { from, to, s3_endpoint, s3_region } => proto::push(&from, &remote::Repo::parse(&to, &remote::Opts { s3_endpoint, s3_region })?),
         Cmd::Verify { dir, files_csv, logical_csv, baseline, retail, work, version } => proto::verify(&dir, &files_csv, &logical_csv, &baseline, &retail, &work, version),
         Cmd::Exe { dir, files_csv, baseline, roots, out, level, mdiv } => exe::run(&dir, &files_csv, &baseline, &roots, &out, level, mdiv),
         Cmd::Keyframes { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {

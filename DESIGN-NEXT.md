@@ -325,9 +325,24 @@ the legacy zips and compares every path's hash, plus the exe.
 Results (`out/proto_*.txt`; Steam and GOG installs, versions 3689..3840): every checked version
 is byte-identical to the reference (27,456 engine-visible paths at 3840, 0 wrong, 0 missing, 0
 extra, exe identical). Fresh 3830: 478 MB, 3.8 s; update 3830 -> 3840: 16.6 MB (level 10, incl.
-exe); fresh 3720: 77 MB. Corrupt blobs and a missing retail source are rejected. Not done: HTTP
-transport, multi-hop chains in the client, keyframes, the compliance gate on literals,
+exe); fresh 3720: 77 MB. Corrupt blobs and a missing retail source are rejected. Not done:
+multi-hop chains in the client, keyframes, the compliance gate on literals,
 non-FAF-part files (init_faf.lua, dlls), and parallel-safe cache locking.
+
+Transport (`src/remote.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
+`s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
+Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and
+`blobs/<hex>`, so any static host or CDN works. S3 requests are signed with AWS Signature V4 when
+`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`) are set, otherwise
+anonymous (public bucket). Retries with backoff on network errors, 429 and 5xx; one pooled agent
+for the parallel downloads; blob and result hashes are still checked, so a CDN or bucket is not
+trusted for integrity. `push --from <dir> --to s3://...` uploads blobs first (skipping existing),
+then manifests, then `index.json`. Tested: SigV4 against the AWS documentation test vector; push
+and install through an independent SigV4-verifying mock S3 (wrong secret and anonymous access are
+rejected); install through `python -m http.server`. Fresh 3830 over HTTP: 478 MB, 6.2 s on
+localhost, update 3830 -> 3840: 16.6 MB, 1.6 s; both editions verify byte-identical. Not tested
+against real AWS. The manifest itself is not signed yet (integrity of the manifest and the mount
+list would need a signature, see open items).
 
 ## 5. Test field (Rust)
 

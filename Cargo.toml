@@ -14,6 +14,7 @@ rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+ureq = "3"
 walkdir = "2.5.0"
 zip = { version = "9.3.0", default-features = false, features = ["deflate"] }
 zstd = "0.13"
