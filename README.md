@@ -1,7 +1,6 @@
 # faf-deltaforge
 
-Measurement test field and working prototype for the next-generation FAF patching system
-(successor of BiReUS and of the never-released Java Deltaforge).
+Measurement test field and working prototype for a new FAF patching approach.
 
 **Problem.** A FAF version is a small overlay on top of the retail game (Supreme Commander: Forged
 Alliance, Steam or GOG). We may not distribute any original game content. Derived files may only be
@@ -18,11 +17,61 @@ Read first: [`DESIGN-NEXT.md`](DESIGN-NEXT.md) (requirements, findings, decision
 and [`ARCHITECTURE.md`](ARCHITECTURE.md) (how the application is built). [`CLAUDE.md`](CLAUDE.md) holds
 the project rules and the facts about the input data.
 
+## Background (for readers new to FAF patching)
+
+Terms in *italics* are explained in the [glossary](#glossary) at the end of this file.
+
+**What has to be patched.** FAF (Forged Alliance Forever) is the community-run multiplayer platform
+for the 2007 game Supreme Commander: Forged Alliance. FAF does not ship a game of its own: players
+install the original game (the *retail* install, from Steam or GOG) and FAF adds to it. A FAF
+*version* (a number such as 3840) is a set of files that replace or extend retail files: Lua game
+code, textures, models, balance data, and a modified game executable (`ForgedAlliance.exe`). The game
+finds its files through a virtual file system built from archives (`.scd`, `.nx2`, `.nxt`, all plain
+zip files) that are *mounted* in a fixed order; where two archives contain the same path, the one
+mounted first wins. FAF's files therefore work as an *overlay* on top of retail.
+
+Two things make this harder than an ordinary game update:
+
+- **Replays.** A FAF replay only plays back correctly on exactly the version that recorded it, so
+  players need access to *old* versions, not just the newest.
+- **Copyright.** FAF may not distribute the original game's content. FAF files that were made by
+  editing a retail file contain retail content. Such a file may only be delivered as a *patch*
+  against a retail file the player already owns, never as a full file.
+
+**How it works today (the legacy system).** The FAF server keeps a version table (`data/` holds an
+export): 19 *logical files* (the exe, init and data-path scripts, a DLL, an old `faforever.faf`
+archive and eleven mod *parts* such as `lua`, `textures`, `units`) and, for every logical file, one
+row per version in which it changed, with the file's name and MD5. FAF version N is, for each
+logical file, the row with the highest version <= N. Each part is a zip that holds a **full
+snapshot** of that part, not a difference to the previous one, and the client just mounts the zips
+of the wanted version. This is simple, but a changed part is a new complete file, and the zips
+contain retail-derived files as ordinary content (the compliance measurements found 1,239 distinct
+contents at new paths that are really edited retail files). The full history is 2,303 files, 49 GB.
+
+**Why not simply patch from version to version?** The obvious fix is a binary patch (e.g. bsdiff)
+from each version to the next, applied to whole archives. The design discussion behind this project
+found two problems with that:
+
+1. *Version coupling.* A patch only applies to exactly the version it was made from. When FAF's
+   source repository later copies more original files into a version, the assumptions about what a
+   base contains break.
+2. *IO amplification.* Patching inside nested archives means unpacking them to temporary folders,
+   diffing and re-zipping, so every byte is written several times. On slow disks that costs more
+   than downloading the file.
+
+**The approach here.** Describe every version as a list of files with content hashes (a *manifest*),
+and make every file buildable by several alternative *recipes* (full file, patch against a retail
+file, patch against an older FAF file). The player's computer takes the cheapest recipe for which it
+holds the inputs. Retail files are the starting points; they exist only on the player's side. This is
+a measurement field and prototype: the server side (`publish`) and the downloading side (`install`)
+work and are tested, launching the game from the result is not built yet.
+
 ## Hard rule
 
 Never distribute copyrighted original content. Patches are generated against local retail files, and
-nothing original is uploaded. The one agreed exception is a measured, per-patch leak budget for exe
-anchors (see DESIGN-NEXT.md 4.12). Counsel should confirm it before release.
+nothing original is uploaded. The one agreed exception is a measured, per-patch leak budget for the
+exe *anchors*, the patches that start an exe chain from the retail exe (see DESIGN-NEXT.md 3.12).
+Counsel should confirm it before release.
 
 ## Build
 
@@ -73,7 +122,7 @@ faf-deltaforge scan-retail "$STEAM" -o out/steam.jsonl
 faf-deltaforge scan-retail "$GOG" -o out/gog.jsonl
 
 # 2. Check the legacy files against the MD5s in the version table (reads all 49 GB; the 3832 lesson:
-#    the tables themselves can be wrong, see DESIGN-NEXT.md 4.13)
+#    the tables themselves can be wrong, see DESIGN-NEXT.md 3.13)
 faf-deltaforge scan-faf
 
 # 3. Find retail content inside FAF files: writes out/derived_sources.csv, which publish uses as
@@ -151,7 +200,7 @@ produces garbage only after republishing with other settings, an input fix or an
 `scripts/e2e-real.sh` runs steps 4, 5, 7 and 8 for a few versions on both editions.
 
 How it works (repository format, publish stages, compliance gate, install, client cache, trust model,
-invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NEXT.md`](DESIGN-NEXT.md) 4.13.
+invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NEXT.md`](DESIGN-NEXT.md) 3.13.
 
 **Options worth knowing** (`--help` lists all):
 
@@ -211,8 +260,37 @@ then the rest. `compliance` must run before the commands that read `out/derived_
 Code map and test levels: [`ARCHITECTURE.md`](ARCHITECTURE.md) sections 9 and 10.
 
 ```
-cargo test --release                      # unit + end-to-end tests on a synthetic game, about 5 s
+cargo test --release                      # unit + end-to-end tests on a synthetic game, a few seconds
 cargo llvm-cov --release --summary-only   # line coverage (about 90 %); --html for a browsable report
 scripts/e2e-real.sh                       # publish, install, verify on the real inputs (VERSIONS=..., FRESH=1)
 scripts/fa-repo-test.sh                   # stable from fa tags, develop CI rounds with retention + gc (FA=../fa)
 ```
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| **FAF** | Forged Alliance Forever, the community multiplayer platform; also the name of the mod (the "featured mod") it distributes. |
+| **fa repo** | FAF's public git repository with the game's Lua code and assets (`~/faf/fa` locally). Its release tags are numbered like versions. The *shipped* files, not git, are the source of truth (DESIGN-NEXT.md 3.14). |
+| **retail, edition** | The original game as the player bought it. An edition is one distribution of it (Steam, GOG; retail CD is not covered yet). Editions are almost identical; the exe differs. |
+| **`.scd`, `.nx2`, `.nxt`** | Zip archives the game mounts. `.scd` are retail's; `.nx2` / `.nxt` are FAF's (`.nxt` is the older name). |
+| **part** | One mod archive of a FAF version (`lua`, `textures`, `units`, ...), a full snapshot of that folder of the fa repo. |
+| **logical file** | One row of `data/updates_faf.csv`: a part, the exe or another file, tracked across versions. |
+| **version, build** | A FAF version is a number (3840). In the `develop` channel every snapshot is a *build* with its own increasing number. |
+| **legacy files** | The 2,303 files the existing deployment wrote for all versions, plus the version tables. Input of `publish`. |
+| **mount, mount order** | Registering an archive or folder in the game's virtual file system. For a path in several mounted places the first mounted wins. |
+| **overlay** | The files of a version that the retail archives it still mounts do not already provide with the same content. Only these have to be obtained. |
+| **content, node** | A file's bytes, identified by the SHA-256 of the uncompressed data. Identical bytes at any path or version are one node. |
+| **manifest** | The description of one version: path, content hash, size and recipes of every overlay file, plus the retail archives to keep mounted. |
+| **recipe** | One way to build a node: `copy` from a local file, `zstd` (a compressed full file, only for FAF-authored content), `zstd-patch` (a patch against one or more source contents) or `bsdiff` (used for the exe). |
+| **patch** | Data that turns known source bytes into the target. Needs the sources; contains only what differs. `zstd` "patch-from" uses the source as a dictionary; `bsdiff` is a classic binary diff. |
+| **root** | Content that exists only on the client (retail files). Never uploaded; every recipe chain must end in roots or in content the client already built. |
+| **anchor, chain, hop** | The exe is patched from the retail exe once (the anchor) and every later build from the previous one (a chain of hops), so only the first build needs retail bytes. |
+| **compliance gate, leak** | At publish time the gate measures how many retail bytes a patch would have to carry itself (its *leak*) and rejects patches over a budget. |
+| **channel** | A named line of versions with its own signed index: `stable` (numbered releases, all kept) and `develop` (snapshots of FAF's `fafdevelop` branch, only the newest N kept). |
+| **repository** | The static files the publisher produces: `keys.json`, channel indexes, manifests and blobs (ARCHITECTURE.md section 4). |
+| **blob** | A file in the repository's `blobs/` folder, named by its SHA-256: a recipe payload, a packed manifest or a manifest delta. |
+| **store, tree** | On the player's side: the *store* holds every built content once; a *tree* is one version's overlay as links into the store, so switching versions copies nothing. |
+| **publisher, `gc`** | The server-side job that runs `publish`; `gc` deletes blobs no channel references any more. |
+| **root key, release key** | Ed25519 keys. The offline root key signs the list of release keys; a release key signs a channel's index. The client ships with the root public key. |
+| **replay** | A recording of a match that only plays back on the exact FAF version that made it. |

@@ -24,7 +24,7 @@ pub struct GateConfig {
     pub mdiv: u64,
     /// budget per overlay recipe (bytes)
     pub max_leak: u64,
-    /// budget per exe recipe (bytes); bsdiff anchors need literals, see DESIGN-NEXT.md 4.12
+    /// budget per exe recipe (bytes); bsdiff anchors need literals, see DESIGN-NEXT.md 3.12
     pub max_leak_exe: u64,
     /// publish even if dropped recipes leave an edition without a usable recipe
     pub allow_violations: bool,

@@ -12,7 +12,7 @@
 #   scripts/fa-repo-test.sh
 #   FA=../fa TAGS=3718,3719 KEEP=2 scripts/fa-repo-test.sh
 #
-# The default tags equal what was shipped. Other ranges report known differences (DESIGN-NEXT.md 4.14):
+# The default tags equal what was shipped. Other ranges report known differences (DESIGN-NEXT.md 3.14):
 # the deployment stamps lua/version.lua, switches off DebugComponent's debug flags and generates the
 # changelog (all versions from 3812 on), early versions used another layout, and some tags point at a
 # different commit than the one deployed.

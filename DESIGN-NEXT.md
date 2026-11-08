@@ -1,9 +1,16 @@
 # FAF Deltaforge — Design Notes & Test Plan
 
-Outcome of a design discussion (2026-11-03) on replacing BiReUS with a faster, more robust
-patching system for FAForever. This document is meant to be self-contained: it is the
-starting point for building a measurement test field on a machine that has all retail
-installations available.
+Outcome of a design discussion (2026-11-03) on replacing the version-to-version patching idea with a faster, more robust
+patching system for FAForever, and what the test field and the prototype showed afterwards.
+New to the topic? Read the background and glossary in [`README.md`](README.md) first.
+
+**How to read this document.** Sections 1-3.11 are the original plan and reasoning (written before
+any measurement). Sections 3.12-3.14 record what was measured and decided and **override the plan
+where they differ**; the places that changed are marked "(changed, see ...)". Section 4 is the
+measurement plan that was carried out; its status is noted there. How the finished prototype is
+built is in [`ARCHITECTURE.md`](ARCHITECTURE.md). No existing tool covers the whole combination of
+requirements below, so this builds a thin layer on proven building blocks; the survey behind that
+conclusion is in Appendix A at the end.
 
 ---
 
@@ -13,16 +20,25 @@ FAF needs to bring a player's Forged Alliance installation to an exact FAF versi
 (including old versions, for replays) **without ever distributing copyrighted original
 game content**.
 
-BiReUS (this repo) tried to do this with repository-wide bsdiff patches between versions.
-It failed in practice for two reasons:
+*How it works today.* A FAF version is a set of files that overlay the retail game. Each logical
+file (the exe, init scripts, and eleven mod parts such as `lua` or `textures`) has one row per
+version in which it changed, in the server's version table; version N takes, per logical file,
+the newest row <= N. Each part is a zip with a full snapshot of that part, and the game mounts
+the zips of the wanted version. A changed part is therefore a new complete file, and the zips
+contain retail-derived files as ordinary content. Players also need old versions, because a replay
+only plays back on the exact version that recorded it.
 
-1. **Version coupling.** Patches were "apply onto version N". When the fa repo
-   retroactively copied *more* original files into a later version, assumptions about
-   the base broke. Any design based on version-to-version patch chains has this problem.
+The obvious improvement is repository-wide bsdiff patches between versions (a patch from every
+existing version to each new one, applied recursively into zip files). The design discussion
+found two reasons why that approach does not work for FAF:
+
+1. **Version coupling.** Patches are "apply onto version N". If the fa repo
+   retroactively copies *more* original files into a later version, assumptions about
+   the base break. Any design based on version-to-version patch chains has this problem.
 2. **IO amplification.** Multi-level unzip of nested archives to temp folders, diffing,
-   and re-zipping meant every byte was written several times. On slow notebooks that was
-   more expensive than downloading the full files. Python made it worse, but the data
-   flow was the root cause.
+   and re-zipping means every byte is written several times. On slow notebooks that is
+   more expensive than downloading the full files; the data flow, not the implementation
+   language, is the root cause.
 
 ## 2. Hard requirements
 
@@ -35,28 +51,13 @@ It failed in practice for two reasons:
   replay of an old version).
 - Minimal client IO: no temp-folder unpacking, no recompression of unchanged data.
 - Tolerate the fa repo copying more original files into later versions after the fact.
+- Compatibility is tiered by age (decided 2026-11-04): the current version plus or minus about a
+  year must stay small to download; the older a version, the larger a download is acceptable.
+  There is no old-style patching system next to the new one.
 
-## 3. Existing solutions (survey)
+## 3. Design
 
-No existing tool covers the full combination of: external read-only baseline (incl.
-entries inside `.scd` archives) + "never a full download for derived files" + per-file
-patch path selection with keyframes. Relevant building blocks / inspiration:
-
-| Tool | Matches | Missing |
-|---|---|---|
-| **OSTree** static deltas | Closest conceptually: content-addressed objects, per-commit manifests, per-object bsdiff deltas, from-scratch deltas | Linux OS trees, no zip-entry baseline, no "no full objects" guarantee |
-| **butler / wharf** (itch.io) | Per-file game patching on Windows; client computes cheapest patch chain vs. full download | Baseline = previous build only; full-download fallback |
-| **desync / casync / bita** | Arbitrary local files as seed | Chunk-based: changed chunks are downloaded raw incl. surrounding original bytes → violates copyright rule |
-| **zsync** | Client-side rsync with local seed over static HTTP | Same chunk problem, weak with compressed data |
-| **Google archive-patcher** | Diffs zip contents uncompressed | Requires byte-identical recompression (fragile) |
-| **Git** (thin packs) | Content-addressed objects, bounded delta chains. Clients could build the baseline commit locally with identical SHA and fetch FAF on top | Git decides delta vs. full object itself → copyright rule not enforceable; git on Windows clients |
-| **zstd `--patch-from`**, **HDiffPatch**, **bsdiff**, **Courgette/Zucchini** | Patch engines | — (use as libraries) |
-
-**Conclusion:** build a thin custom layer; reuse proven patch engines and hash libraries.
-
-## 4. Design
-
-### 4.1 Core model
+### 3.1 Core model
 
 - The unit is a **single file** (or a single entry inside a retail `.scd`), identified by
   the **content hash of its uncompressed bytes**.
@@ -66,7 +67,7 @@ patch path selection with keyframes. Relevant building blocks / inspiration:
   version and are never transferred or stored twice.
 - `.nx2` containers are dropped entirely. We reason about all files of the binary worktree.
 
-### 4.2 File classes
+### 3.2 File classes
 
 Every file in a manifest is classified by the server:
 
@@ -77,9 +78,9 @@ Every file in a manifest is classified by the server:
 | **FAF-authored** (no original content) | Full download (`raw`/`zstd`), no source |
 
 Classification is not only by path: a server-side **similarity / compliance check**
-(see 4.7) detects original content in files at new paths.
+(see 3.7) detects original content in files at new paths.
 
-### 4.3 Recipes
+### 3.3 Recipes
 
 Each manifest entry lists one or more recipes; the client picks the cheapest one whose
 sources it has, then verifies the result hash. On mismatch, try the next recipe; never
@@ -99,7 +100,10 @@ fall back to a full download of derived content.
 ```
 
 - `codec`: enum (`raw`, `zstd`, `zstd-patch`, `bsdiff`, `hdiff`, …). The client refuses
-  manifests using unknown codecs; manifest carries `min_client_version`.
+  manifests using unknown codecs; manifest carries `min_client_version`. (Changed, see
+  ARCHITECTURE.md section 3-4: the prototype has `copy`, `zstd`, `zstd-patch` and `bsdiff`; there
+  is no `raw`, `hdiff` or `min_client_version`; a client skips recipes with unknown codecs and
+  refuses an unknown manifest `format`. The JSON above is illustrative.)
 - `sources`: **ordered list of content hashes** (not edition/path references!). Multiple
   sources = concatenated dictionary for files merged from several originals.
 - `patch_size`: lets the client choose the cheapest path.
@@ -108,7 +112,7 @@ fall back to a full download of derived content.
   algorithm can change later. SHA-256 is fine and dependency-free in Java; BLAKE3 is
   faster. CRC32 (from zip central directories) is only used as a cheap pre-filter.
 
-### 4.4 Codec choice
+### 3.4 Codec choice
 
 - The server tries all candidate codecs per file and keeps the smallest patch — no
   file-type rules needed unless generation becomes too slow.
@@ -117,7 +121,7 @@ fall back to a full download of derived content.
 - zstd notes: source must fit in the match window (`--long=N` for sources > ~128 MB,
   decoder needs the same setting); source must match byte-exactly (guaranteed by hashing).
 
-### 4.5 Keyframes (replacement for BiReUS intermediate baselines)
+### 3.5 Keyframes (intermediate baselines, so that patches stay small) (changed, see 3.12: dropped for overlay files)
 
 Problem: a frequently changing file drifts far from the original; baseline→current patches
 grow, prev→current patches only help clients on the previous version.
@@ -135,7 +139,7 @@ grow, prev→current patches only help clients on the previous version.
 A big file changed once and then kept unchanged has the same hash forever → stored and
 transferred exactly once.
 
-### 4.6 Multiple baselines
+### 3.6 Multiple baselines
 
 - Server keeps a **baseline table per known edition** (Steam, GOG, CD+3599, localized CDs).
 - Sources are content hashes, so the client does not need to know its edition: it indexes
@@ -154,7 +158,7 @@ transferred exactly once.
 - The executable is the most likely file to differ (DRM / Steam wrapper). Check how FAF
   currently handles it before designing around it.
 
-### 4.7 Compliance check (publish gate)
+### 3.7 Compliance check (publish gate)
 
 A patch is only clean if its **literal bytes** (not the references into the source) contain
 no original content.
@@ -165,10 +169,10 @@ no original content.
    longer than a threshold (e.g. 64 bytes).
 3. On hit: fix classification / add missing source to the dictionary, or block the release.
 
-This also catches the old BiReUS failure mode (original files silently copied into the
-repo) automatically.
+This also catches the failure mode of original files silently being copied into the
+repository, automatically.
 
-### 4.8 Client layout
+### 3.8 Client layout
 
 - Retail `.scd` archives are **mounted in place, read-only** — never copied or unpacked.
 - FAF **overlay** (only paths differing from the local retail content) mounted with higher
@@ -184,7 +188,11 @@ repo) automatically.
 Update IO ≈ fetch manifest + diff against local index + download missing patches/blobs +
 apply + hardlink.
 
-### 4.9 Server
+Status: `install` builds the store and the trees (hard links) and writes `mounts.json`; the
+generated init file and the launcher do not exist yet, so no game has been started from a tree
+(ARCHITECTURE.md section 11).
+
+### 3.9 Server
 
 - Static files only (CDN-friendly, immutable, content-addressed): blobs, patches,
   manifests. No patch-on-request server, no queue.
@@ -195,7 +203,7 @@ apply + hardlink.
 - Manifests could be derived from git trees of the fa repo, but the **shipped** files are
   the source of truth.
 
-### 4.10 Storage estimate (to be verified)
+### 3.10 Storage estimate (to be verified)
 
 | Part | Expectation |
 |---|---|
@@ -213,7 +221,11 @@ git rev-list --objects --all \
   | awk '$1=="blob"{s+=$2} END{print s/1024/1024 " MB"}'
 ```
 
-### 4.11 Things to verify
+### 3.11 Things to verify
+
+Status: item 5 (edition differences) and the mount-order and deletion questions (items 1-2) were
+answered by the test field, see 3.12 "Mount order", "GOG baseline" and "Hiding". Items 3-4 (load time
+of many loose files, `mount_dir` on directories) are still untested because no game was launched.
 
 1. **Mount precedence:** does a higher-priority overlay override *individual files* inside
    a retail `.scd`?
@@ -225,17 +237,18 @@ git rev-list --objects --all \
 5. **Edition differences:** how many files really differ between Steam / GOG / CD+3599 /
    localized versions.
 
-### 4.12 Decisions and results from the test field (Nov 2026)
+### 3.12 Decisions and results from the test field (Nov 2026)
 
-Measured numbers: `out/*_report.txt`, memory notes in the repo history (commits dd62798..a950367).
+Measured numbers are in `out/*_report.txt` (committed; the commits dd62798..a950367 hold the measurement
+phases).
 
 **Graph model.** Every file content is a node (hash). An edge says `target = sources + patch`
-(4.3). Roots are the client's retail files; they are never distributed. The client takes the
+(3.3). Roots are the client's retail files; they are never distributed. The client takes the
 cheapest path from whatever it holds: retail, its installed version, or anything reconstructed
 locally. Chains of previous-version patches need no extra server storage. Measured gain over
 fixed recipes is small for the overlay (1-2 MB per update), because cost is dominated by
 genuinely new FAF content (textures). Reverse edges (latest -> older version) for replays
-are not yet modelled.
+are not modelled in `publish` (see "Reverse patches" below for the measurement).
 
 **Client layout.** The retail install is never modified. Everything generated lives in a
 separate work directory, with a size-limited cache (least recently used evicted first;
@@ -258,7 +271,7 @@ state and does not replace legacy exes; it is a new root with no retail dependen
 518 KB (GOG client) of retail code (.text) that exists only in the other edition's exe
 (`out/exeleak_report.txt`); the client's other files could source only about 48 / 8 KB. Owner
 position: a patch with excerpts is not the whole copyrighted work. Policy: the compliance check
-(4.7) reports literal bytes per patch against a configured budget; overlay patches are at
+(3.7) reports literal bytes per patch against a configured budget; overlay patches are at
 most ~391 B, only the exe anchors use the exception. Needs sign-off by FAF counsel before
 release. Option kept open: drop legacy exes and run old replays on the newest exe.
 
@@ -272,14 +285,14 @@ paths the game never sees: 287 paths / 10.8 MB non-identical at 3840 (max 20.6 M
 from manifests. `out/mountcheck.csv`. Retail `lua.scd`, `moholua.scd`, `mohodata.scd`,
 `schook.scd` are no longer mounted either (content embedded in `lua.nx2`): the client's generated
 tree must provide the identical entries of those parts itself (copy/link from retail) and must not
-expose retail-only files FAF dropped (design item 4.11-2, not yet quantified).
+expose retail-only files FAF dropped (design item 3.11-2, not yet quantified).
 
 **GOG baseline.** Only 139 distinct overlay contents use one of the 6 edition-specific UI files
 as a source; patches total 3.05 MB for both editions (max difference 227 B). Overlay patching is
 edition-neutral. `out/editiondiff_report.txt`.
 
-**Reverse patches for replays.** One patch per consecutive content pair, from the newer to the
-older (11 MB extra storage). Replay of an old version from a current client: 15 -> 11 MB
+**Reverse patches for replays.** Measured only (`keyframes` command), not generated by `publish`: one
+patch per consecutive content pair, from the newer to the older (11 MB extra storage). Replay of an old version from a current client: 15 -> 11 MB
 (1 year back: 12.5 -> 9 MB). `out/keyframes_report.txt`.
 
 **Compliance on final dictionaries.** Residual retail bytes after subtracting each content's
@@ -296,17 +309,20 @@ archives. Only 75 retail entries are lost to the game: 62 editor entries (brushe
 54.9 MB, map editor, marked unused in init), 8 `schook.scd` hooks, and 5 small `lua.scd` files
 (`ai/strategy-test.lua`, `sim/strategybuilder.lua`, `sim/strategymanager.lua`,
 `ui/dialogs/createunitfilters.lua`, `ui/game/layouts/chat_layout.lua`). Checked against the shipped
-`lua.3840.nx2` (the `~/faf/fa` clone ends at Dec 2020, v1.5.3634, so it only gives history): the
+`lua.3840.nx2` (the branches of the local `~/faf/fa` clone end in Dec 2020, so they only give history;
+the numbered tags up to 3840 were fetched in Nov 2026, see 3.14): the
 5 files are dead code. Nothing imports them; the only `import()` of a lost file is
 `SkirmishStrategyList.lua` -> `strategy-test.lua`, and nothing imports `SkirmishStrategyList.lua`.
 `StrategyBuilder.lua` / `StrategyManager.lua` still existed in fa `develop` in 2020 and were
-removed later; the others never existed there. So hiding needs no whiteout mechanism. Rule: the manifest carries the set of mounted retail archives per version
+removed later; the others never existed there. So hiding needs no whiteout mechanism.
+
+Rule: the manifest carries the set of mounted retail archives per version
 (a short list), and the client builds its tree from that set plus the overlay.
 
 **Still open.** Exact patch literals; HDiffPatch comparison; DDS compression of the new
 textures; retail-only files the engine no longer mounts (hiding).
 
-### 4.13 Prototype: results
+### 3.13 Prototype: results
 
 The design above is implemented as a working prototype (`publish`, `push`, `install`, `verify`,
 signing, directory/HTTP/S3 transport). How it is built: [`ARCHITECTURE.md`](ARCHITECTURE.md). This
@@ -359,7 +375,7 @@ part of the test suite.
 comparison; reverse and skip manifest deltas; previous-version chains for overlay files; key
 revocation and root rotation.
 
-### 4.14 Channels and server-side clean-up (Nov 2026)
+### 3.14 Channels and server-side clean-up (Nov 2026)
 
 **Problem.** FAF has two kinds of releases. *Stable* releases from the fa repo are numbered versions
 that must stay installable for replays. *fafdevelop* is a snapshot of the development state: each new
@@ -403,7 +419,7 @@ an index, and their blobs then become garbage. `gc` removes them:
 - **One writer.** Object storage has no locks, so `publish`, `push` and `gc` for a repository run as
   one serialised job.
 
-Expected garbage (measured on the local repositories, section 4.13): stable produces almost none,
+Expected garbage (measured on the local repositories, section 3.13): stable produces almost none,
 because one-run publishes are deterministic (0 unreferenced blobs in all six test repositories).
 Stable needs `gc` only after a republish with other settings, an input fix, or an aborted push.
 Develop produces garbage with every build that falls out of retention. The repository then holds
@@ -488,20 +504,22 @@ Still open independently of that: develop builds have no exe of their own yet (t
 contain it); without `:<exe>` in `--release` the newest legacy exe applies. The develop test uses the
 tree's `init_faf.lua`, because `init_fafdevelop.lua` is a developer-mode init.
 
-## 5. Test field (Rust)
+## 4. Test field (Rust)
 
 Goal: measure every assumption above with real data before building the product.
 All original content stays local; nothing is uploaded.
 
+Status (Nov 2026): phases 1-3 are done (results in 3.12), and a large part of phase 4 as the
+prototype (3.13, 3.14); what remains of phase 4 is the game launch and the client decision.
+
 ### Inputs (on the test machine)
 
-- Steam installation path: `TODO`
-- GOG installation path: `TODO`
-- Retail CD + 3599 installation path (+ language): `TODO`
-- All FAF released versions (shipped files per version, from archive or FAF API/content
-  server): `TODO`
-- Local clone of the fa repo: `TODO`
-- Scratch dir with ~10–30 GB free: `TODO`
+The concrete paths are in [`README.md`](README.md) ("Inputs") and [`CLAUDE.md`](CLAUDE.md).
+
+- Steam and GOG installations: available. Retail CD + patch 3599 (+ language): not yet; everything is
+  hash-based, so an edition is added by scanning it.
+- All FAF released versions: the legacy files (2,303 files) with the version tables.
+- Local clone of the fa repo: available.
 
 ### Phase 1 — Baseline inventory
 
@@ -531,7 +549,8 @@ All original content stays local; nothing is uploaded.
 
 ### Phase 4 — Client prototype (only if Phase 3 numbers justify it)
 
-- Overlay materialization (hardlinks), generated init file, mount test in the real game.
+- Overlay materialization (hardlinks: done), generated init file and mount test in the real game
+  (not done).
 - Load time loose files vs. uncompressed zip.
 - Decide client integration (Java in the FAF client vs. Rust CLI).
 
@@ -543,3 +562,23 @@ All original content stays local; nothing is uploaded.
 - `sha2` and/or `blake3`
 - `rayon` (parallel hashing / patch generation), `walkdir`, `serde` + `serde_json`
 - `clap` for the CLI
+
+---
+
+## Appendix A. Existing solutions (survey)
+
+No existing tool covers the full combination of: external read-only baseline (incl.
+entries inside `.scd` archives) + "never a full download for derived files" + per-file
+patch path selection with keyframes. Relevant building blocks / inspiration:
+
+| Tool | Matches | Missing |
+|---|---|---|
+| **OSTree** static deltas | Closest conceptually: content-addressed objects, per-commit manifests, per-object bsdiff deltas, from-scratch deltas | Linux OS trees, no zip-entry baseline, no "no full objects" guarantee |
+| **butler / wharf** (itch.io) | Per-file game patching on Windows; client computes cheapest patch chain vs. full download | Baseline = previous build only; full-download fallback |
+| **desync / casync / bita** | Arbitrary local files as seed | Chunk-based: changed chunks are downloaded raw incl. surrounding original bytes → violates copyright rule |
+| **zsync** | Client-side rsync with local seed over static HTTP | Same chunk problem, weak with compressed data |
+| **Google archive-patcher** | Diffs zip contents uncompressed | Requires byte-identical recompression (fragile) |
+| **Git** (thin packs) | Content-addressed objects, bounded delta chains. Clients could build the baseline commit locally with identical SHA and fetch FAF on top | Git decides delta vs. full object itself → copyright rule not enforceable; git on Windows clients |
+| **zstd `--patch-from`**, **HDiffPatch**, **bsdiff**, **Courgette/Zucchini** | Patch engines | — (use as libraries) |
+
+**Conclusion:** build a thin custom layer; reuse proven patch engines and hash libraries.

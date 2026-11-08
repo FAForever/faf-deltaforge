@@ -3,7 +3,9 @@
 How faf-deltaforge is built: components, data flow, the repository format between server and client,
 the trust model, the client's local state, and the rules the code keeps. For *why* (requirements,
 alternatives, measurements) read [`DESIGN-NEXT.md`](DESIGN-NEXT.md); for *how to run it* read
-[`README.md`](README.md).
+[`README.md`](README.md). The README also has the background (what FAF patches, how the legacy system
+works, why plain version-to-version patching falls short) and a glossary of the terms used here (overlay, recipe, anchor,
+channel, ...); read it first if those are new to you.
 
 ## 1. Goal and constraints
 
@@ -302,7 +304,7 @@ seconds. Keep it covering every recipe kind when adding features.
 
 ## 11. Not built yet
 
-- **Launching the game.** Nothing mounts a tree yet: a generated init file that mounts `trees/<v>`
+- **Launching the game.** Nothing mounts a tree yet: a generated init file that mounts `trees/<c>/<v>`
   and the listed retail archives, the FAF files outside the mod parts (`init_faf.lua`, DLLs), and a
   launcher. `verify` proves the engine-visible file set; no game has been started from a tree.
 - **Product integration.** The FAF client is Java; this is a Rust CLI and library. Open: call the
@@ -314,5 +316,5 @@ seconds. Keep it covering every recipe kind when adding features.
 - **Publisher as a server CronJob.** An incremental update mode (only versions the channel lacks,
   against the newest published one as base, from local files and the local repository), the version
   table from the database, a fast no-op, fafdevelop builds on content change, develop patching against
-  stable, a lock file, and the retail window index on a persistent volume (DESIGN-NEXT.md 4.14).
+  stable, a lock file, and the retail window index on a persistent volume (DESIGN-NEXT.md 3.14).
 - **Per-build exes for develop** (the fa repo does not contain the exe).

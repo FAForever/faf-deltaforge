@@ -3,9 +3,10 @@
 //! ```text
 //! <work>/.lock                     held while an install runs
 //! <work>/retail_index.jsonl        inventory of the retail install (+ retail_index.root: which one)
-//! <work>/trust.json                highest index sequence seen per repo id (rollback protection)
+//! <work>/trust.json                highest sequences seen (keys.json per repo id, index per repo id and channel)
+//! <work>/manifests/<c>/<v>.json    recently used verified manifests (delta bases)
 //! <work>/store/<sha256 hex>        content store: every built content, named by its hash
-//! <work>/trees/<version>/...       one tree per version: hard links into the store + mounts.json
+//! <work>/trees/<c>/<v>/...         one tree per channel and version: hard links into the store + mounts.json
 //! ```
 use anyhow::{Context, Result};
 use std::collections::HashSet;

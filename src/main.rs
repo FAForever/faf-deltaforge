@@ -72,7 +72,7 @@ struct GateArgs {
     /// Max retail bytes a single overlay recipe may carry (lower-bound measurement)
     #[arg(long, default_value_t = 65536)]
     max_leak: u64,
-    /// Same for an exe recipe (bsdiff anchors need a literal budget, see DESIGN-NEXT.md 4.12)
+    /// Same for an exe recipe (bsdiff anchors need a literal budget, see DESIGN-NEXT.md 3.12)
     #[arg(long, default_value_t = 1048576)]
     max_leak_exe: u64,
     /// Window sampling divisor of the gate (power of two; smaller = finer, more memory)

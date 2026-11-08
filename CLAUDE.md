@@ -1,9 +1,6 @@
 # faf-deltaforge
 
-Measurement test field (Rust) for the next-generation FAF patching system, successor of
-BiReUS (`~/faf/BiReUS`, Python) and of the never-released Java **Deltaforge**
-(https://github.com/Brutus5000/deltaforge, public, last commit Aug 2020; its README/`PatchTaskV1`
-are worth a look). **Read `DESIGN-NEXT.md` first** (design, hard requirements, results), then
+Measurement test field (Rust) for a new FAF patching approach. **Read `DESIGN-NEXT.md` first** (design, hard requirements, results), then
 `ARCHITECTURE.md` (how the application is built: components, repository format, trust, invariants).
 
 Hard rule: never distribute copyrighted original game content; derived files only as patches
@@ -15,9 +12,9 @@ against content the client already has. Original content stays local; nothing ge
 - Retail CD + patch 3599: **skipped for now** (add later, everything is hash-based)
 - FAF legacy files: `~/faf/legacy-featured-mod-files/updates_faf_files` (2303 files, 49 GB:
   ~1350 .nx2, ~500 .nxt, 215 ForgedAlliance*.exe, init_faf*.lua, dlls)
-- Version mapping: `data/updates_faf.csv` (logical files: `?,id,filename,path`, 18 rows; path is
+- Version mapping: `data/updates_faf.csv` (logical files: `row,id,filename,path`, 19 rows, no header; path is
   `bin` or `gamedata`) and `data/updates_faf_files.csv` (`row,fileId,version,name,md5,obsolete`,
-  2252 rows, versions 1..3840). Newer than the Feb 2021 DB dump in `~/faf/faf-db-dump/dump.sql`
+  2253 rows, no header, versions 1..3840). Newer than the Feb 2021 DB dump in `~/faf/faf-db-dump/dump.sql`
   (1452 rows); schema in `~/faf/db/migrations/V107__baseline_schema.sql`. MD5s allow verifying
   the files on disk. Two rows can share (fileId, version): fileId 18 / 3832 has a broken
   `projectiles_3832.nx2` (row 2657, not a zip) and the real `projectiles.3832.nx2` (row 2658);
@@ -38,11 +35,6 @@ against content the client already has. Original content stays local; nothing ge
   `lua/ui/menus/main.lua`). Other differences are only DirectX redists in different folders
   and `steam_api.dll`/`steam_appid.txt`. So one baseline + a few per-edition variants; the exe
   is the real edition-specific problem (215 FAF exe builds patch from it).
-- Old Deltaforge learnings: it patched tag-to-tag (version chains) and recursively through
-  archives (the IO amplification we want to avoid); its `ADD` action copied a target file that
-  equals the baseline into the patch, which would leak original content (our compliance check
-  in 4.7 must prevent this). Useful ideas kept: JGraphT-style shortest path over recipes,
-  CRC32 pre-filter. Branch `feature/zip-merger` (2019) unread.
 
 ## Toolchain notes
 - cargo 1.99 (updated by the user; the old 1.73 could not build current crates).
