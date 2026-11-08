@@ -11,13 +11,13 @@
 //!    and for the exe `bsdiff` from the retail exe (anchors) or from the previous build (chain). Every
 //!    candidate passes the compliance [`gate`].
 //! 5. **coverage**: every edition must be able to build every content from its own retail alone.
-//! 6. **manifests** and the (signed) **index**.
+//! 6. **manifests** and the (signed) **index** of the channel, after applying its retention (`keep`).
+//!
+//! Server-side clean-up of what retention or republishing leaves unreferenced is [`gc`].
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -27,11 +27,12 @@ use crate::legacy::history::{Class, Item, Model};
 use crate::legacy::mount::{plan, winners};
 use crate::legacy::retail::RetailIndex;
 use crate::legacy::Inputs;
-use crate::repo::format::{Codec, Manifest, Node, Recipe, EXE_PATH, MANIFEST_FORMAT};
+use crate::repo::format::{channel_dir, check_channel, Codec, Manifest, Node, Recipe, EXE_PATH, MANIFEST_FORMAT};
 use crate::repo::sign;
-use crate::util::{content_hash, hash_hex, mb, read_zip_idx, write_atomic};
+use crate::util::{content_hash, hash_hex, mb, write_atomic};
 
 pub mod gate;
+pub mod gc;
 mod index;
 pub mod push;
 
@@ -48,6 +49,14 @@ pub struct SignConfig {
 
 #[derive(Clone, Debug)]
 pub struct PublishConfig {
+    /// channel to publish into (`stable`, `develop`, ...)
+    pub channel: String,
+    /// retention: keep only this many newest versions of the channel (0 = all)
+    pub keep: usize,
+    /// replace manifests the channel already has when this run computes different ones (other
+    /// settings, fixed inputs). Off: published manifests never change, so clients' held manifests stay
+    /// valid delta bases (a run that includes earlier versions only uses them as patch bases)
+    pub rewrite: bool,
     pub versions: Vec<u32>,
     /// zstd level
     pub level: i32,
@@ -59,9 +68,14 @@ pub struct PublishConfig {
 
 #[derive(Debug)]
 pub struct PublishReport {
+    /// versions whose manifest this run wrote (new ones; changed ones only with `rewrite`)
     pub written: Vec<u32>,
-    /// versions listed in the index (this run and earlier ones)
+    /// published versions whose manifest this run would have changed but kept (without `rewrite`)
+    pub kept: Vec<u32>,
+    /// versions listed in the channel's index (this run and earlier ones)
     pub listed: usize,
+    /// versions dropped from the channel by retention (their blobs are left for `gc`)
+    pub retired: Vec<u32>,
     pub new_blob_bytes: u64,
     pub recipes_dropped: usize,
     /// (path, hash, edition) left without a standalone recipe (only with `allow_violations`)
@@ -135,10 +149,19 @@ struct Ctx<'a> {
 }
 
 pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<PublishReport> {
+    check_channel(&cfg.channel)?;
+    if repo.join("index.json").exists() || repo.join("manifests").exists() {
+        bail!("{} has the layout from before channels (index.json / manifests/ at the top); publish into a new directory", repo.display());
+    }
     inp.check_roots()?;
-    let signer = load_signer(repo, &cfg.sign)?;
+    let mut versions = cfg.versions.clone();
+    versions.sort();
+    versions.dedup();
+    let mdir = repo.join(channel_dir(&cfg.channel)).join("manifests");
+    let retire = retention(&mdir, &versions, cfg.keep)?;
+    let signer = load_signer(repo, &cfg.sign, &cfg.channel)?;
     std::fs::create_dir_all(repo.join("blobs"))?;
-    std::fs::create_dir_all(repo.join("manifests"))?;
+    std::fs::create_dir_all(&mdir)?;
     let ctx = Ctx {
         inp,
         gate: Gate::new(inp, &cfg.gate)?,
@@ -148,9 +171,6 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
         level: cfg.level,
         blobs: Blobs { dir: repo.join("blobs"), new_bytes: AtomicU64::new(0) },
     };
-    let mut versions = cfg.versions.clone();
-    versions.sort();
-    versions.dedup();
 
     let plans = ctx.plan_versions(&versions)?;
     let hashes = ctx.hash_contents(&plans)?;
@@ -188,7 +208,7 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
     }
 
     let exe_sizes: HashMap<&str, u64> = jobs.iter().filter(|j| j.exe).map(|j| (j.hash.as_str(), j.size)).collect();
-    let mut written = vec![];
+    let (mut written, mut kept) = (vec![], vec![]);
     for (vp, (v, ents)) in plans.iter().zip(&entries) {
         let m = Manifest {
             format: MANIFEST_FORMAT,
@@ -198,27 +218,70 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
             aux: exe_chain(ents, &table, &ctx.retail, &exe_sizes)?,
         };
         m.validate().with_context(|| format!("version {v}: publish produced an invalid manifest"))?;
-        write_atomic(&repo.join("manifests").join(format!("{v}.json")), &serde_json::to_vec(&m)?)?;
-        println!("version {v}: {} entries, mounted retail {}", m.entries.len(), m.mounted_retail.len());
+        let (mp, bytes) = (mdir.join(format!("{v}.json")), serde_json::to_vec(&m)?);
+        match std::fs::read(&mp) {
+            Ok(old) if old == bytes => continue, // unchanged
+            Ok(_) if !cfg.rewrite => {
+                kept.push(*v);
+                continue;
+            }
+            _ => {}
+        }
+        write_atomic(&mp, &bytes)?;
+        println!("{} {v}: {} entries, mounted retail {}", cfg.channel, m.entries.len(), m.mounted_retail.len());
         written.push(*v);
     }
-    let listed = index::write_index(repo, &ctx.blobs, signer.as_ref(), &cfg.sign)?;
+    if !kept.is_empty() {
+        println!("kept the published manifests of {} (this run would change them; --rewrite replaces them)", kept.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+    }
+    for v in &retire {
+        std::fs::remove_file(mdir.join(format!("{v}.json")))?;
+    }
+    if !retire.is_empty() {
+        println!("retention (keep {}): dropped {} from channel '{}'; run gc to remove what only they used", cfg.keep, retire.iter().map(u32::to_string).collect::<Vec<_>>().join(", "), cfg.channel);
+    }
+    let listed = index::write_index(repo, &cfg.channel, &ctx.blobs, signer.as_ref(), &cfg.sign)?;
     let new_blob_bytes = ctx.blobs.new_bytes.load(Relaxed);
-    println!("repository {}: {} versions written ({listed} listed), {:.1} MB of new blobs", repo.display(), written.len(), mb(new_blob_bytes));
-    Ok(PublishReport { written, listed, new_blob_bytes, recipes_dropped, uncovered })
+    println!("repository {} channel '{}': {} versions written ({listed} listed), {:.1} MB of new blobs", repo.display(), cfg.channel, written.len(), mb(new_blob_bytes));
+    Ok(PublishReport { written, kept, listed, retired: retire, new_blob_bytes, recipes_dropped, uncovered })
 }
 
-fn load_signer(repo: &Path, sc: &SignConfig) -> Result<Option<SigningKey>> {
+/// Versions of the channel that retention drops: all but the `keep` newest of the published ones plus
+/// this run's. Fails (before any work) if that would drop a version of this run.
+fn retention(mdir: &Path, run: &[u32], keep: usize) -> Result<Vec<u32>> {
+    let mut all: Vec<u32> = run.to_vec();
+    if mdir.exists() {
+        for f in std::fs::read_dir(mdir)? {
+            let name = f?.file_name().to_string_lossy().into_owned();
+            if let Some(v) = name.strip_suffix(".json").and_then(|n| n.parse::<u32>().ok()) {
+                all.push(v);
+            }
+        }
+    }
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.dedup();
+    if keep == 0 || all.len() <= keep {
+        return Ok(vec![]);
+    }
+    let mut drop = all.split_off(keep);
+    if let Some(v) = drop.iter().find(|v| run.contains(v)) {
+        bail!("--keep {keep} would drop version {v} of this run (newer versions are already published)");
+    }
+    drop.sort_unstable();
+    Ok(drop)
+}
+
+fn load_signer(repo: &Path, sc: &SignConfig, channel: &str) -> Result<Option<SigningKey>> {
     let Some(kp) = &sc.key else { return Ok(None) };
     let sk = sign::load_signing_key(kp)?;
-    sign::check_delegation(repo, &sk, &sc.repo_id)?;
+    sign::check_delegation(repo, &sk, &sc.repo_id, channel)?;
     Ok(Some(sk))
 }
 
 impl Ctx<'_> {
     fn read(&self, l: &Loc) -> Result<Vec<u8>> {
         match l {
-            Loc::Zip { row, zidx } => read_zip_idx(&self.inp.legacy_dir.join(&self.model.rows[*row].name), *zidx),
+            Loc::Zip { row, zidx } => self.model.open_part(&self.inp.legacy_dir, *row)?.read(*zidx),
             Loc::File(n) => Ok(std::fs::read(self.inp.legacy_dir.join(n))?),
         }
     }
@@ -251,13 +314,10 @@ impl Ctx<'_> {
         let hashed: Vec<Vec<((u32, u64), String)>> = per_part
             .par_iter()
             .map(|(ri, items)| -> Result<Vec<_>> {
-                let mut z = zip::ZipArchive::new(BufReader::new(File::open(self.inp.legacy_dir.join(&self.model.rows[*ri].name))?))?;
+                let mut z = self.model.open_part(&self.inp.legacy_dir, *ri)?;
                 let mut out = vec![];
                 for (k, idx) in items {
-                    let mut f = z.by_index(*idx as usize)?;
-                    let mut b = Vec::with_capacity(f.size() as usize);
-                    f.read_to_end(&mut b)?;
-                    out.push((*k, content_hash(&b)));
+                    out.push((*k, content_hash(&z.read(*idx)?)));
                 }
                 Ok(out)
             })

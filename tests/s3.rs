@@ -23,7 +23,7 @@ fn bucket(endpoint: &str, c: Credentials) -> Repo {
 
 fn install(w: &World, repo: &Repo, work: &std::path::Path, v: u32) -> anyhow::Result<client::InstallReport> {
     let key = w.root_key();
-    client::install(repo, &InstallOptions { retail_root: &w.steam, work, version: v, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) })
+    client::install(repo, &InstallOptions { retail_root: &w.steam, work, channel: "stable", version: Some(v), cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) })
 }
 
 #[test]
@@ -36,7 +36,7 @@ fn push_and_install_through_signed_s3() {
     // a wrong secret is rejected by the server (push starts with HEAD, whose 403 has no body; a GET shows why)
     let wrong = bucket(&endpoint, creds("wrong", None));
     assert!(format!("{:#}", push(&w.repo, &wrong).unwrap_err()).contains("HTTP 403"));
-    let e = format!("{:#}", wrong.get("index.json", 1 << 20).unwrap_err());
+    let e = format!("{:#}", wrong.get("keys.json", 1 << 20).unwrap_err());
     assert!(e.contains("SignatureDoesNotMatch"), "{e}");
     assert!(s3.objects.lock().unwrap().is_empty());
 
@@ -45,7 +45,7 @@ fn push_and_install_through_signed_s3() {
     assert!(first.uploaded > 0);
     let keys: Vec<String> = s3.objects.lock().unwrap().keys().cloned().collect();
     assert!(keys.iter().all(|k| k.starts_with("/faf/releases/main/")), "{keys:?}");
-    for k in ["index.json", "keys.json", "manifests/100.json", "manifests/101.json"] {
+    for k in ["channels/stable/index.json", "keys.json", "channels/stable/manifests/100.json", "channels/stable/manifests/101.json"] {
         assert!(keys.contains(&format!("/faf/releases/main/{k}")), "{k} missing");
     }
     assert_eq!(keys.len(), first.uploaded + 4);
@@ -58,7 +58,7 @@ fn push_and_install_through_signed_s3() {
     install(&w, &signed, &work, 100).unwrap();
     install(&w, &signed, &work, 101).unwrap();
     assert_eq!(s3.fail_next.load(SeqCst), 0);
-    assert!(verify(&w.inputs, &w.steam, &work, 101).unwrap().ok());
+    assert!(verify(&w.inputs, &w.steam, &work, "stable", 101).unwrap().ok());
 
     // anonymous: refused by a private bucket, works on a public one
     let anon = bucket(&endpoint, Credentials::Anonymous);
@@ -68,7 +68,7 @@ fn push_and_install_through_signed_s3() {
     let before = s3.signed_requests.load(SeqCst);
     install(&w, &anon, &w.work("anon"), 101).unwrap();
     assert_eq!(s3.signed_requests.load(SeqCst), before, "anonymous requests carry no signature");
-    assert!(verify(&w.inputs, &w.steam, &w.work("anon"), 101).unwrap().ok());
+    assert!(verify(&w.inputs, &w.steam, &w.work("anon"), "stable", 101).unwrap().ok());
     // and anonymous writes are still refused
     assert!(format!("{:#}", push(&w.repo, &anon).unwrap_err()).contains("403"));
 }
@@ -83,4 +83,48 @@ fn missing_objects_are_reported_not_retried() {
     let e = format!("{:#}", install(&w, &repo, &w.work("x"), 100).unwrap_err());
     assert!(e.contains("not found"), "{e}");
     assert!(t.elapsed().as_secs() < 2, "a 404 must fail fast, not go through the retry backoff");
+}
+
+#[test]
+fn gc_through_s3_with_paged_listing() {
+    use deltaforge_nx::publish::gc::{gc, GcConfig};
+    let w = World::new("s3-gc");
+    let mut c = w.publish_config(&[100, 101]);
+    (c.channel, c.keep) = ("develop".into(), 2);
+    publish::publish(&w.inputs, &w.repo, &c).unwrap();
+    let (s3, endpoint) = MockS3::start("AKIDTEST", "s3cret", REGION);
+    s3.page_size.store(4, SeqCst); // many pages: continuation tokens
+    let b = bucket(&endpoint, creds("s3cret", None));
+    push(&w.repo, &b).unwrap();
+    {
+        let mut o = s3.objects.lock().unwrap();
+        o.insert("/faf/releases/main/README.txt".into(), b"ours? no".to_vec());
+        o.insert("/faf/releases/other/blobs/aa".into(), b"another repository".to_vec());
+    }
+    let r = gc(&b, &GcConfig { delete: false, grace_secs: 0 }).unwrap();
+    assert!(r.complete() && r.unreferenced == 0, "{r:?}");
+    assert_eq!((r.foreign.clone(), r.objects), (vec!["README.txt".to_string()], s3.objects.lock().unwrap().len() - 1));
+
+    // retention drops 100; push uploads but never deletes, gc does (after the grace period)
+    c.versions = vec![101, 102];
+    publish::publish(&w.inputs, &w.repo, &c).unwrap();
+    push(&w.repo, &b).unwrap();
+    let old = "/faf/releases/main/channels/develop/manifests/100.json";
+    assert!(s3.objects.lock().unwrap().contains_key(old));
+    let first = gc(&b, &GcConfig { delete: true, grace_secs: 3600 }).unwrap();
+    assert!(first.deleted == 0 && first.waiting > 0, "{first:?}");
+    assert!(s3.objects.lock().unwrap().contains_key("/faf/releases/main/gc-state.json"));
+    let second = gc(&b, &GcConfig { delete: true, grace_secs: 0 }).unwrap();
+    assert_eq!((second.deleted, s3.deletes.load(SeqCst)), (first.waiting, first.waiting));
+    let o = s3.objects.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert!(!o.iter().any(|k| k == old));
+    assert!(o.iter().any(|k| k.ends_with("README.txt")) && o.iter().any(|k| k == "/faf/releases/other/blobs/aa"), "foreign objects stay");
+
+    // the bucket still serves both retained builds from scratch
+    let key = w.root_key();
+    for v in [101, 102] {
+        let work = w.work(&format!("fresh-{v}"));
+        client::install(&b, &InstallOptions { retail_root: &w.steam, work: &work, channel: "develop", version: Some(v), cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) }).unwrap();
+        assert!(verify(&w.inputs, &w.steam, &work, "develop", v).unwrap().ok());
+    }
 }

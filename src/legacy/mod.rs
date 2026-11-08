@@ -5,12 +5,14 @@
 //! - [`retail`]: inventories of retail installs (`scan-retail`) and the per-edition [`retail::RetailIndex`].
 //! - [`mount`]: version resolution and the engine's mount rule (what a version looks like in game).
 //! - [`derived`]: extra retail sources per derived content (`derived_sources.csv`).
+//! - [`release`]: versions from a source tree (a checkout of the fa repo) instead of the legacy files.
 use anyhow::Result;
 use std::path::PathBuf;
 
 pub mod derived;
 pub mod history;
 pub mod mount;
+pub mod release;
 pub mod retail;
 
 /// Where the inputs live. The CLI fills this from shared arguments; tests point it at a fixture.
@@ -28,12 +30,14 @@ pub struct Inputs {
     pub roots: Vec<PathBuf>,
     /// `derived_sources.csv` from `compliance` (optional file)
     pub derived_csv: PathBuf,
+    /// versions built from source trees; they replace the legacy files of their version
+    pub releases: Vec<release::Release>,
 }
 
 impl Inputs {
     /// Parse the history and classify it against the baselines.
     pub fn model(&self, check_md5: bool) -> Result<history::Model> {
-        history::build(&self.legacy_dir, &self.files_csv, &self.logical_csv, &self.baselines, check_md5)
+        history::build(&self.legacy_dir, &self.files_csv, &self.logical_csv, &self.baselines, &self.releases, check_md5)
     }
 
     /// One root per baseline (commands that read retail content need both lists aligned).

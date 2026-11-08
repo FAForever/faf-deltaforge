@@ -1,7 +1,8 @@
 //! Repository access: local directory, plain HTTP(S) and S3-compatible object storage.
 //!
-//! A repository is just `index.json`, `manifests/<v>.json` and `blobs/<hex>`, so a transport only needs
-//! get / exists / put by key. S3 uses path-style URLs (`<endpoint>/<bucket>/<prefix>/<key>`) and AWS
+//! A repository is just static objects (`keys.json`, `channels/<c>/...`, `blobs/<hex>`), so a transport
+//! only needs get / exists / put by key, plus list / delete for the publisher's `gc` (directory and S3;
+//! a plain HTTP repository is read-only). S3 uses path-style URLs (`<endpoint>/<bucket>/<prefix>/<key>`) and AWS
 //! Signature V4 when credentials are present (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, optional
 //! AWS_SESSION_TOKEN); without credentials requests are anonymous (public bucket).
 use anyhow::{anyhow, bail, Context, Result};
@@ -40,6 +41,9 @@ impl std::error::Error for TooLarge {}
 
 /// Most an error response body may be (it only goes into the message).
 const MAX_ERROR_BODY: u64 = 64 << 10;
+
+/// Most one S3 listing page may be (1000 keys are ~300 KB of XML).
+const MAX_LIST_PAGE: u64 = 16 << 20;
 
 #[derive(Clone)]
 pub struct S3 {
@@ -183,6 +187,47 @@ impl Repo {
             Repo::S3(s) => s.request("PUT", key, Some(data), MAX_ERROR_BODY).map(|_| ()),
         }
     }
+
+    /// Every object whose key starts with `prefix` ("" = all): (key, size), in no particular order.
+    pub fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        match self {
+            Repo::Local(p) => {
+                let mut out = vec![];
+                if !p.exists() {
+                    return Ok(out);
+                }
+                for e in walkdir::WalkDir::new(p).min_depth(1) {
+                    let e = e?;
+                    if !e.file_type().is_file() {
+                        continue;
+                    }
+                    let rel = e.path().strip_prefix(p)?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                    if rel.starts_with(prefix) {
+                        out.push((rel, e.metadata()?.len()));
+                    }
+                }
+                Ok(out)
+            }
+            Repo::Http { .. } => bail!("listing a plain http repository is not supported (use s3:// or a directory)"),
+            Repo::S3(s) => s.list(prefix),
+        }
+    }
+
+    /// Delete one object; deleting a missing object is not an error.
+    pub fn delete(&self, key: &str) -> Result<()> {
+        let r = match self {
+            Repo::Local(p) => match std::fs::remove_file(p.join(key)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                r => r.with_context(|| p.join(key).display().to_string()),
+            },
+            Repo::Http { .. } => bail!("deleting from a plain http repository is not supported (use s3:// or a directory)"),
+            Repo::S3(s) => s.request("DELETE", key, None, MAX_ERROR_BODY).map(|_| ()),
+        };
+        match r {
+            Err(e) if e.is::<NotFound>() => Ok(()),
+            r => r,
+        }
+    }
 }
 
 /// One shared agent so connections are pooled (keep-alive) across the parallel downloads.
@@ -209,6 +254,7 @@ fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8
                 "GET" => apply(ag.get(url), headers).call()?,
                 "HEAD" => apply(ag.head(url), headers).call()?,
                 "PUT" => apply(ag.put(url), headers).send(body.unwrap_or(&[]))?,
+                "DELETE" => apply(ag.delete(url), headers).call()?,
                 m => bail!("method {m}"),
             };
             let st = resp.status().as_u16();
@@ -252,13 +298,81 @@ fn apply<B>(mut r: ureq::RequestBuilder<B>, headers: &[(String, String)]) -> ure
 impl S3 {
     fn request(&self, method: &str, key: &str, body: Option<&[u8]>, max: u64) -> Result<(u16, Vec<u8>)> {
         let path = if self.prefix.is_empty() { format!("/{}/{}", self.bucket, key) } else { format!("/{}/{}/{}", self.bucket, self.prefix, key) };
-        let url = format!("{}{}", self.endpoint, encode_path(&path));
+        self.request_path(method, &path, &[], body, max)
+    }
+
+    /// A request on a raw path (`/bucket[/key]`) with query parameters (unencoded).
+    fn request_path(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&[u8]>, max: u64) -> Result<(u16, Vec<u8>)> {
+        let mut q: Vec<(String, String)> = query.iter().map(|(k, v)| (encode_query(k), encode_query(v))).collect();
+        q.sort();
+        let canon_query = q.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+        let url = format!("{}{}{}{canon_query}", self.endpoint, encode_path(path), if canon_query.is_empty() { "" } else { "?" });
         let headers = match &self.creds {
             None => vec![],
-            Some(c) => sign(method, &self.host, &encode_path(&path), &self.region, &c.access_key, &c.secret_key, c.session_token.as_deref(), body.unwrap_or(&[]), &amz_now()),
+            Some(c) => sign(method, &self.host, &encode_path(path), &canon_query, &self.region, &c.access_key, &c.secret_key, c.session_token.as_deref(), body.unwrap_or(&[]), &amz_now()),
         };
         http(method, &url, &headers, body, max)
     }
+
+    /// ListObjectsV2 over all pages; keys relative to the repository prefix.
+    fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let base = if self.prefix.is_empty() { String::new() } else { format!("{}/", self.prefix) };
+        let full = format!("{base}{prefix}");
+        let (mut out, mut token) = (vec![], None::<String>);
+        loop {
+            let mut q = vec![("list-type", "2"), ("prefix", full.as_str())];
+            if let Some(t) = &token {
+                q.push(("continuation-token", t.as_str()));
+            }
+            let (_, body) = self.request_path("GET", &format!("/{}", self.bucket), &q, None, MAX_LIST_PAGE)?;
+            let xml = String::from_utf8(body).context("S3 listing is not UTF-8")?;
+            for c in xml_all(&xml, "Contents") {
+                let key = xml_unescape(xml_first(c, "Key").ok_or_else(|| anyhow!("S3 listing: entry without Key"))?);
+                let size = xml_first(c, "Size").and_then(|s| s.trim().parse().ok()).ok_or_else(|| anyhow!("S3 listing: no Size for {key}"))?;
+                if let Some(k) = key.strip_prefix(&base) {
+                    out.push((k.to_string(), size));
+                }
+            }
+            if xml_first(&xml, "IsTruncated").map(str::trim) != Some("true") {
+                return Ok(out);
+            }
+            token = Some(xml_unescape(xml_first(&xml, "NextContinuationToken").ok_or_else(|| anyhow!("S3 listing truncated without a continuation token"))?));
+        }
+    }
+}
+
+/// Contents of every `<tag>...</tag>` (no nesting of the same tag, as in S3 listings).
+fn xml_all<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut out = vec![];
+    let mut rest = xml;
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        let Some(j) = after.find(&close) else { break };
+        out.push(&after[..j]);
+        rest = &after[j + close.len()..];
+    }
+    out
+}
+
+fn xml_first<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    xml_all(xml, tag).into_iter().next()
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Query-string encoding for SigV4: everything but unreserved characters, '/' included.
+fn encode_query(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
 }
 
 fn encode_path(p: &str) -> String {
@@ -306,9 +420,9 @@ fn amz_time(secs: i64) -> String {
     format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// AWS Signature V4 headers for an S3 request without query string.
+/// AWS Signature V4 headers for an S3 request (`canon_query`: sorted, encoded, `k=v&...`, or "").
 #[allow(clippy::too_many_arguments)]
-fn sign(method: &str, host: &str, canon_path: &str, region: &str, ak: &str, sk: &str, token: Option<&str>, body: &[u8], now: &str) -> Vec<(String, String)> {
+fn sign(method: &str, host: &str, canon_path: &str, canon_query: &str, region: &str, ak: &str, sk: &str, token: Option<&str>, body: &[u8], now: &str) -> Vec<(String, String)> {
     let date = &now[..8];
     let payload = hex(&Sha256::digest(body));
     let mut hdrs: Vec<(String, String)> = vec![("host".into(), host.into()), ("x-amz-content-sha256".into(), payload.clone()), ("x-amz-date".into(), now.into())];
@@ -318,7 +432,7 @@ fn sign(method: &str, host: &str, canon_path: &str, region: &str, ak: &str, sk: 
     hdrs.sort();
     let canon_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
     let signed = hdrs.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(";");
-    let creq = format!("{method}\n{canon_path}\n\n{canon_headers}\n{signed}\n{payload}");
+    let creq = format!("{method}\n{canon_path}\n{canon_query}\n{canon_headers}\n{signed}\n{payload}");
     let scope = format!("{date}/{region}/s3/aws4_request");
     let sts = format!("AWS4-HMAC-SHA256\n{now}\n{scope}\n{}", hex(&Sha256::digest(creq.as_bytes())));
     let k = hmac(&hmac(&hmac(&hmac(format!("AWS4{sk}").as_bytes(), date.as_bytes()), region.as_bytes()), b"s3"), b"aws4_request");
@@ -355,6 +469,34 @@ mod tests {
     #[test]
     fn encode_path_keeps_unreserved_only() {
         assert_eq!(encode_path("/b/p q/ä+x"), "/b/p%20q/%C3%A4%2Bx");
+    }
+
+    #[test]
+    fn s3_listing_parse() {
+        let xml = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>p/a&amp;b</Key><Size>3</Size></Contents><Contents><Key>p/c</Key><Size>10</Size></Contents><NextContinuationToken>t+1</NextContinuationToken></ListBucketResult>";
+        let c = xml_all(xml, "Contents");
+        assert_eq!(c.len(), 2);
+        assert_eq!(xml_unescape(xml_first(c[0], "Key").unwrap()), "p/a&b");
+        assert_eq!(xml_first(xml, "NextContinuationToken"), Some("t+1"));
+        assert_eq!(encode_query("a/b c+="), "a%2Fb%20c%2B%3D");
+    }
+
+    #[test]
+    fn local_list_and_delete() {
+        let d = std::env::temp_dir().join(format!("dfnx-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let r = Repo::Local(d.clone());
+        assert!(r.list("").unwrap().is_empty(), "missing directory: empty");
+        r.put("blobs/aa", b"12").unwrap();
+        r.put("channels/stable/index.json", b"{}").unwrap();
+        let mut all = r.list("").unwrap();
+        all.sort();
+        assert_eq!(all, [("blobs/aa".to_string(), 2), ("channels/stable/index.json".to_string(), 2)]);
+        assert_eq!(r.list("blobs/").unwrap().len(), 1);
+        r.delete("blobs/aa").unwrap();
+        r.delete("blobs/aa").unwrap(); // missing: fine
+        assert_eq!(r.list("blobs/").unwrap().len(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

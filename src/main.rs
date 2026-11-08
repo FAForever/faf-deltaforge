@@ -3,8 +3,10 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
+use deltaforge_nx::legacy::release::Release;
 use deltaforge_nx::legacy::Inputs;
 use deltaforge_nx::publish::{GateConfig, PublishConfig, SignConfig};
+use deltaforge_nx::repo::format::DEFAULT_CHANNEL;
 use deltaforge_nx::repo::{sign, transport, Repo};
 use deltaforge_nx::{analysis, client, legacy, publish, verify};
 
@@ -28,11 +30,15 @@ struct InputArgs {
     /// Extra retail sources per derived content (from `compliance`)
     #[arg(long, default_value = "out/derived_sources.csv")]
     derived: PathBuf,
+    /// A version built from a source tree (fa repo checkout) instead of the legacy files:
+    /// `<version>=<dir>[:<exe file>]`, repeatable. Replaces the legacy files of that version
+    #[arg(long = "release", value_parser = Release::parse)]
+    releases: Vec<Release>,
 }
 
 impl InputArgs {
     fn inputs(self) -> Inputs {
-        Inputs { legacy_dir: self.dir, files_csv: self.files_csv, logical_csv: self.logical_csv, baselines: self.baseline, roots: self.roots, derived_csv: self.derived }
+        Inputs { legacy_dir: self.dir, files_csv: self.files_csv, logical_csv: self.logical_csv, baselines: self.baseline, roots: self.roots, derived_csv: self.derived, releases: self.releases }
     }
 }
 
@@ -110,15 +116,25 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     // ------------------------------------------------------------------ prototype
-    /// Server: publish versions into a static repository (manifests + blobs + index)
+    /// Server: publish versions into a channel of a static repository (manifests + blobs + index)
     Publish {
         #[command(flatten)]
         inp: InputArgs,
         /// Repository directory to write
         #[arg(long, default_value = "work/repo")]
         repo: PathBuf,
-        /// Versions to publish, comma separated
-        #[arg(long, value_delimiter = ',', required = true)]
+        /// Channel to publish into
+        #[arg(long, default_value = DEFAULT_CHANNEL)]
+        channel: String,
+        /// Retention: keep only this many newest versions in the channel (0 = all); run gc afterwards
+        #[arg(long, default_value_t = 0)]
+        keep: usize,
+        /// Replace published manifests that this run computes differently (other settings, fixed
+        /// inputs); by default a published manifest never changes
+        #[arg(long)]
+        rewrite: bool,
+        /// Versions to publish, comma separated (`--release` versions are added)
+        #[arg(long, value_delimiter = ',')]
         versions: Vec<u32>,
         /// zstd level
         #[arg(long, default_value_t = 10)]
@@ -128,17 +144,18 @@ enum Cmd {
         /// Exe: retail-anchor recipes for every N-th build (0 = only the first build; 1 = every build)
         #[arg(long, default_value_t = 0)]
         exe_anchor_every: u32,
-        /// Release signing key (hex file from `keygen`); without it index.json is unsigned
+        /// Release signing key (hex file from `keygen`), delegated for the channel; without it the
+        /// channel index is unsigned
         #[arg(long)]
         sign_key: Option<PathBuf>,
-        /// Repository id, bound into keys.json and index.json
+        /// Repository id, bound into keys.json and the channel indexes
         #[arg(long, default_value = "faf")]
         repo_id: String,
         /// Validity of index.json; the publisher has to re-sign before it expires
         #[arg(long, default_value_t = 30)]
         index_valid_days: u64,
     },
-    /// Upload a local repository directory to s3://bucket/prefix (or another directory)
+    /// Upload a local repository directory to s3://bucket/prefix (or another directory); never deletes
     Push {
         #[arg(long, default_value = "work/repo")]
         from: PathBuf,
@@ -146,6 +163,24 @@ enum Cmd {
         to: String,
         #[command(flatten)]
         s3: S3Args,
+    },
+    /// Server: remove objects no channel references (dry run unless --delete); checks completeness
+    Gc {
+        /// Repository: directory or s3://bucket/prefix
+        #[arg(long, default_value = "work/repo")]
+        repo: String,
+        #[command(flatten)]
+        s3: S3Args,
+        /// Delete unreferenced objects older than the grace period (otherwise only report)
+        #[arg(long)]
+        delete: bool,
+        /// How long an object must have been unreferenced before it is deleted (clients that fetched
+        /// an older index, publishes in progress)
+        #[arg(long, default_value_t = 24)]
+        grace_hours: u64,
+        /// Fail if a referenced object is missing or has a wrong size
+        #[arg(long)]
+        check: bool,
     },
     /// Client: build the tree for a version from a repository and a local retail install
     Install {
@@ -166,14 +201,17 @@ enum Cmd {
         /// Work directory (retail index, content store, trees)
         #[arg(long)]
         work: PathBuf,
+        #[arg(long, default_value = DEFAULT_CHANNEL)]
+        channel: String,
+        /// Version to install (default: the channel's newest)
         #[arg(long)]
-        version: u32,
+        version: Option<u32>,
         /// Content store limit in MB (0 = unlimited): contents no kept tree references are evicted (least
         /// recently used first); if still over, the oldest trees (never the current one) are removed
         #[arg(long, default_value_t = 3072)]
         cache_mb: u64,
-        /// Keep the trees of this many most recently installed versions (0 = all); pruned trees are
-        /// rebuilt from the store without downloads
+        /// Keep the trees of this many most recently installed versions per channel (0 = all); pruned
+        /// trees are rebuilt from the store without downloads
         #[arg(long, default_value_t = 3)]
         keep_trees: usize,
         #[arg(long)]
@@ -187,6 +225,8 @@ enum Cmd {
         retail: PathBuf,
         #[arg(long)]
         work: PathBuf,
+        #[arg(long, default_value = DEFAULT_CHANNEL)]
+        channel: String,
         #[arg(long)]
         version: u32,
     },
@@ -195,11 +235,12 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Root key signs keys.json: the release public keys that may sign index.json
+    /// Root key signs keys.json: the release public keys and the channels each may sign
     Delegate {
         #[arg(long)]
         root_key: PathBuf,
-        /// Release public key (hex or file), repeatable
+        /// Release public key (hex or file), optionally with its channels: `keys/ci.pub=develop`
+        /// (default: all channels); repeatable. Lists every allowed key: keys left out lose access
         #[arg(long, required = true)]
         release_pub: Vec<String>,
         #[arg(long, default_value = "faf")]
@@ -339,23 +380,36 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Publish { inp, repo, versions, level, gate, exe_anchor_every, sign_key, repo_id, index_valid_days } => {
-            let cfg = PublishConfig { versions, level, exe_anchor_every, gate: gate.config(), sign: SignConfig { key: sign_key, repo_id, valid_days: index_valid_days } };
-            publish::publish(&inp.inputs(), &repo, &cfg).map(drop)
+        Cmd::Publish { inp, repo, channel, keep, rewrite, versions, level, gate, exe_anchor_every, sign_key, repo_id, index_valid_days } => {
+            let inputs = inp.inputs();
+            let mut versions = versions;
+            versions.extend(inputs.releases.iter().map(|r| r.version));
+            if versions.is_empty() {
+                bail!("nothing to publish: give --versions and/or --release");
+            }
+            let cfg = PublishConfig { channel, keep, rewrite, versions, level, exe_anchor_every, gate: gate.config(), sign: SignConfig { key: sign_key, repo_id, valid_days: index_valid_days } };
+            publish::publish(&inputs, &repo, &cfg).map(drop)
         }
         Cmd::Push { from, to, s3 } => publish::push::push(&from, &s3.repo(&to)?).map(drop),
-        Cmd::Install { repo, s3, pubkey, insecure, retail, work, version, cache_mb, keep_trees, rescan } => {
+        Cmd::Gc { repo, s3, delete, grace_hours, check } => {
+            let r = publish::gc::gc(&s3.repo(&repo)?, &publish::gc::GcConfig { delete, grace_secs: grace_hours * 3600 })?;
+            if check && !r.complete() {
+                bail!("repository incomplete: {} missing, {} with a wrong size", r.missing.len(), r.wrong_size.len());
+            }
+            Ok(())
+        }
+        Cmd::Install { repo, s3, pubkey, insecure, retail, work, channel, version, cache_mb, keep_trees, rescan } => {
             let root_key = match (&pubkey, insecure) {
                 (Some(p), false) => Some(sign::load_public_key(p)?),
                 (None, true) => None,
                 (Some(_), true) => bail!("--pubkey and --insecure exclude each other"),
                 (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
             };
-            let o = client::InstallOptions { retail_root: &retail, work: &work, version, cache_limit: cache_mb.saturating_mul(1 << 20), rescan, keep_trees, root_key: root_key.as_ref() };
+            let o = client::InstallOptions { retail_root: &retail, work: &work, channel: &channel, version, cache_limit: cache_mb.saturating_mul(1 << 20), rescan, keep_trees, root_key: root_key.as_ref() };
             client::install(&s3.repo(&repo)?, &o).map(drop)
         }
-        Cmd::Verify { inp, retail, work, version } => {
-            if !verify::verify(&inp.inputs(), &retail, &work, version)?.ok() {
+        Cmd::Verify { inp, retail, work, channel, version } => {
+            if !verify::verify(&inp.inputs(), &retail, &work, &channel, version)?.ok() {
                 bail!("verification failed");
             }
             Ok(())

@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+use crate::repo::format::{channel_dir, index_key, valid_channel};
 use crate::repo::Repo;
 use crate::util::{is_content_hash, mb};
 
@@ -14,14 +15,19 @@ pub struct PushReport {
     pub bytes: u64,
 }
 
-/// Blobs first (skipping those already there), then manifests, keys.json, and index.json last, so a
-/// reader never sees an index whose manifests or blobs are missing.
+/// Blobs first (skipping those already there), then every channel's manifests, keys.json, and the channel
+/// indexes last, so a reader never sees an index whose manifests or blobs are missing. Never deletes:
+/// what retention dropped stays until [`super::gc`] removes it.
 pub fn push(from: &Path, to: &Repo) -> Result<PushReport> {
-    if !from.join("index.json").exists() {
-        bail!("{}: no index.json, nothing published yet", from.display());
+    let channels = channels(from)?;
+    if channels.is_empty() {
+        bail!("{}: no channel index (channels/<c>/index.json), nothing published yet", from.display());
     }
     let files = |d: &str, keep: &dyn Fn(&str) -> bool| -> Result<Vec<(String, PathBuf)>> {
         let mut v = vec![];
+        if !from.join(d).exists() {
+            return Ok(v);
+        }
         for e in std::fs::read_dir(from.join(d))? {
             let p = e?.path();
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -46,14 +52,34 @@ pub fn push(from: &Path, to: &Repo) -> Result<PushReport> {
         up.fetch_add(1, Relaxed);
         Ok(())
     })?;
-    for (key, p) in files("manifests", &|n| n.ends_with(".json"))? {
-        to.put(&key, &std::fs::read(&p)?)?;
+    for c in &channels {
+        for (key, p) in files(&format!("{}/manifests", channel_dir(c)), &|n| n.ends_with(".json"))? {
+            to.put(&key, &std::fs::read(&p)?)?;
+        }
     }
     if from.join("keys.json").exists() {
         to.put("keys.json", &std::fs::read(from.join("keys.json"))?)?;
     }
-    to.put("index.json", &std::fs::read(from.join("index.json"))?)?;
+    for c in &channels {
+        to.put(&index_key(c), &std::fs::read(from.join(index_key(c)))?)?;
+    }
     let r = PushReport { uploaded: up.into_inner(), skipped: skip.into_inner(), bytes: bytes.into_inner() };
-    println!("pushed {} blobs ({:.1} MB), {} already present", r.uploaded, mb(r.bytes), r.skipped);
+    println!("pushed {} blobs ({:.1} MB), {} already present; channels: {}", r.uploaded, mb(r.bytes), r.skipped, channels.join(", "));
     Ok(r)
+}
+
+/// Channels of a local repository directory that have an index.
+pub fn channels(repo: &Path) -> Result<Vec<String>> {
+    let d = repo.join("channels");
+    let mut out = vec![];
+    if d.exists() {
+        for e in std::fs::read_dir(d)? {
+            let name = e?.file_name().to_string_lossy().into_owned();
+            if valid_channel(&name) && repo.join(index_key(&name)).exists() {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }

@@ -24,14 +24,15 @@ new, quickly and with little download. Constraints that shape the architecture:
  PUBLISHER (offline, has the inputs)                       PLAYER
  ───────────────────────────────────                       ──────────────────────────────────────
  legacy FAF files ─┐                                       own retail install (Steam or GOG)
- version CSVs ─────┼─► publish ──► repository ──► push ──►  static host ──► install ──► work dir
+ version CSVs ─────┤
+ fa repo trees ────┼─► publish ──► repository ──► push ──►  static host ──► install ──► work dir
  retail installs ──┘   (+ gate,    keys.json               (dir/HTTP/       (verify,    ├ store/
- (all editions)        signing)    index.json               S3/CDN)         resolve,    ├ trees/<v>/
-                                   manifests/<v>.json                       build)      │  + mounts.json
-                                   blobs/<sha256>                                       └ ...
+ (all editions)        signing)    channels/<c>/index.json  S3/CDN)         resolve,    ├ trees/<c>/<v>/
+                                   channels/<c>/manifests/                  build)      │  + mounts.json
+                                   blobs/<sha256> ◄── gc                                └ ...
                                                                                           │
                                                        launcher (not built yet) ◄─────────┘
-                                                       mounts trees/<v> + listed retail archives
+                                                       mounts trees/<c>/<v> + listed retail archives
 
  DEVELOPMENT ONLY: verify (installed tree vs. legacy zips), analysis/* (measurements)
 ```
@@ -58,20 +59,28 @@ retail install, the root public key, and the repository URL.
 - **Aux nodes.** Intermediate contents a chain needs that are not part of the version (earlier exe
   builds). Built in memory, never stored.
 - **Tree.** The client's materialised overlay for one version: hard links (or copies) into its store.
+- **Channel.** A named line of versions with its own signed index (`stable`: numbered releases, kept;
+  `develop`: snapshots, only the newest N kept). Versions are immutable; a channel moves forward by
+  adding versions. All channels share the blobs.
 
 ## 4. The repository (contract between server and client)
 
 ```
-keys.json                  envelope, signed by the ROOT key: repo id, expiry, allowed release keys
-index.json                 envelope, signed by a RELEASE key: repo id, sequence, issued/expires,
-                           per version: manifest sha256 + size, packed blob, delta blob (from previous)
-manifests/<version>.json   the manifest (plain JSON; also reachable as packed or delta blobs)
-blobs/<sha256 hex>         recipe payloads, packed manifests, manifest deltas; named by content hash
+keys.json                              envelope, signed by the ROOT key: repo id, expiry, release
+                                       keys with the channels each may sign
+channels/<channel>/index.json          envelope, signed by a RELEASE key: repo id, channel, sequence,
+                                       issued/expires, per version: manifest sha256 + size, packed
+                                       blob, delta blob (from the previous listed version)
+channels/<channel>/manifests/<v>.json  the manifest (plain JSON; also reachable as packed or delta blobs)
+blobs/<sha256 hex>                     recipe payloads, packed manifests, manifest deltas; shared by
+                                       all channels, named by content hash
+gc-state.json                          publisher-side gc bookkeeping; clients never read it
 ```
 
-Everything except `index.json` is immutable and content-addressed; `keys.json` changes only when the
-root key re-delegates. An envelope is `{payload, key?, sig}` where `payload` is the exact signed JSON
-text (no canonicalisation).
+Manifests and blobs are immutable and content-addressed. A channel's `index.json` changes with every
+publish, `keys.json` only when the root key re-delegates. An envelope is `{payload, key?, sig}` where
+`payload` is the exact signed JSON text (no canonicalisation). Channel names are
+`[a-z][a-z0-9-]{0,31}`; the default channel is `stable`.
 
 **Manifest** (`repo::format`): `format`, `version`, `mounted_retail` (archive names in mount order),
 `entries` (nodes: `path`, `hash`, `size`, `recipes`), `aux` (intermediate nodes). Clients reject a
@@ -83,7 +92,10 @@ are skipped (forward compatibility); an unknown `format` is refused.
 (`{blob, size}`: the manifest as a zstd frame) and `delta` (`{from, blob, size}`: a zstd patch
 against the manifest of the previous published version). Both are optional fields (absent in older
 indexes). An unsigned repository (`publish` without `--sign-key`, development only) has a plain list of
-versions as index; clients then need `--insecure` and read `manifests/<v>.json` directly.
+versions as the channel index; clients then need `--insecure` and read the plain manifests directly.
+
+**Key entry** (`repo::sign::KeyEntry`): `key` (hex public key) and `channels` (names, or `*` for
+all). A client accepts a channel index only if its signer is listed for that channel.
 
 ## 5. Server: `publish`
 
@@ -110,11 +122,41 @@ so derived files patch against everything they came from. The measurement is a l
 anchors; later builds are bsdiff patches from the previous build. This keeps retail bytes in the
 repository to a few anchors.
 
+**Inputs.** Versions come from the legacy files (zips + version tables) or, with `--release
+<version>=<dir>[:<exe>]`, from a source tree (`legacy::release`): every top-level folder with a part in
+`updates_faf.csv` becomes that part, `init_faf.lua` the init file. Release rows replace the legacy rows
+of their version; parts whose folder the tree lacks keep the previous row, as the deployment does.
+Everything after the mount plan is the same for both.
+
+**Published manifests never change** unless `--rewrite` is given: a run that includes versions the
+channel already has uses them as patch bases but keeps their manifests, so clients' held manifests stay
+valid delta bases.
+
+**Channels and retention.** `publish --channel <c>` writes into `channels/<c>/`; the release key must
+be delegated for that channel. `--keep N` keeps only the N newest versions of the channel: older
+manifests are removed from the publisher's directory and from the index (their blobs become garbage
+for `gc`). The versions of the current run must be among the kept ones.
+
 **Publishing again** is incremental: blobs are content-addressed (existing ones are not rewritten),
-the index lists every manifest in the repository, its sequence always increases, and packed/delta
-blobs are reused when the manifests involved did not change. All writes are atomic (temp file +
-rename). `push` uploads blobs first, then manifests and `keys.json`, and `index.json` last, so a
-reader never sees an index whose files are missing.
+the index lists every manifest of the channel, its sequence always increases, and packed/delta blobs
+are reused when the manifests involved did not change. All writes are atomic (temp file + rename).
+`push` uploads blobs first, then manifests and `keys.json`, and the channel indexes last, so a reader
+never sees an index whose files are missing. `push` never deletes; that is `gc`'s job.
+
+**Garbage collection** (`publish::gc`) works on any writable repository (the publisher's directory or
+the bucket) through the transport's `list` and `delete`:
+
+1. *Mark*: read every `channels/*/index.json`, every listed manifest (checked against the index hash),
+   and collect the live set: `keys.json`, the indexes, the manifests, their packed and delta blobs,
+   and every recipe blob of every entry and aux node. Any missing or mismatching file aborts `gc`
+   before anything is deleted.
+2. *Sweep*: every other object is unreferenced. `gc-state.json` records when each was first seen
+   unreferenced; objects that became referenced again drop out. Objects unreferenced for longer than
+   `--grace-hours` (default 24) are deleted with `--delete`; without it `gc` only reports.
+3. *Check* (`--check`): every live reference exists, and blobs have the size the manifest states
+   (sizes, not contents: clients hash everything they download anyway).
+
+`publish`, `push` and `gc` on one repository must not run concurrently (no locks on object storage).
 
 ## 6. Client: `install`
 
@@ -122,7 +164,7 @@ reader never sees an index whose files are missing.
 and the root public key.
 
 ```
-lock work dir ─► retail index ─► verify keys.json + index.json ─► get manifest ─► validate
+lock work dir ─► retail index ─► verify keys.json + channel index ─► get manifest ─► validate
    ─► for each distinct content: store hit? else resolve cheapest recipe chain ─► build ─► store
    ─► build tree (links + mounts.json) ─► clean up (trees, store)
 ```
@@ -130,8 +172,10 @@ lock work dir ─► retail index ─► verify keys.json + index.json ─► ge
 1. **Lock** `<work>/.lock` (one install at a time per work dir).
 2. **Retail index**: inventory of the player's install (every loose file and archive entry with its
    hash), cached; rescanned if the work dir is used with another install.
-3. **Index**: `keys.json` must be signed by the root key, `index.json` by a key it delegates; repo
-   ids match, neither expired, sequence not lower than the highest seen (`trust.json`).
+3. **Index**: `keys.json` must be signed by the root key, the channel's `index.json` by a key it
+   delegates for that channel; repo ids and channel match, neither expired, sequence not lower than
+   the highest seen for this repository and channel (`trust.json`). Without `--version` the client
+   installs the channel's newest listed version.
 4. **Manifest** (`client::manifest`): from the held copy (reinstall), else by applying the delta chain
    to the newest held manifest if cheaper than the packed one, else packed, else plain. Every step is
    checked against the signed hash and size.
@@ -142,23 +186,24 @@ lock work dir ─► retail index ─► verify keys.json + index.json ─► ge
    content is never downloaded in full.
 6. **Store** the result atomically under its hash (`client::store`). Store hits are re-hashed before
    use; damaged files are rebuilt.
-7. **Tree** (`client::trees`): `trees/<v>/` gets hard links (copies where links fail) to the store, then
+7. **Tree** (`client::trees`): `trees/<channel>/<v>/` gets hard links (copies where links fail) to the store, then
    `mounts.json` is written *last*: retail archives to mount, and the content hashes the tree uses.
-8. **Clean-up**: remove incomplete trees; keep the `--keep-trees` most recently installed; evict
-   store contents no remaining tree references (least recently used first) down to `--cache-mb`; if
-   still over, remove whole trees (oldest first, never the current one) and evict again.
+8. **Clean-up**: remove incomplete trees; keep the `--keep-trees` most recently installed *per
+   channel*; evict store contents no remaining tree references (least recently used first) down to
+   `--cache-mb`; if still over, remove whole trees (oldest first over all channels, never the current
+   one) and evict again.
 
 **Work directory**
 
 ```
 .lock                       held during an install
 retail_index.jsonl (.root)  inventory of the retail install (and which install it is)
-trust.json                  highest index sequence seen, per repo id
-manifests/<v>.json          the 8 most recently used verified manifests (bases for deltas)
-store/<sha256 hex>          every built content, uncompressed, named by hash
-trees/<v>/...               overlay of version v: links into the store
-trees/<v>/mounts.json       {version, overlay, retail_root, retail_archives, contents}
-trees/.del-*                trees being removed (retried if a removal failed)
+trust.json                  highest index sequence seen, per repo id and channel
+manifests/<c>/<v>.json      per channel the 8 most recently used verified manifests (delta bases)
+store/<sha256 hex>          every built content, uncompressed, named by hash; shared by channels
+trees/<c>/<v>/...           overlay of version v of channel c: links into the store
+trees/<c>/<v>/mounts.json   {channel, version, overlay, retail_root, retail_archives, contents}
+trees/<c>/.del-*            trees being removed (retried if a removal failed)
 ```
 
 The store keeps final files only: downloaded blobs and intermediate exe builds are discarded after
@@ -168,8 +213,9 @@ use, because a patch builds exactly one result and that result is what later pat
 
 ```
 root public key (shipped with the client)
-  └─ keys.json      signature (root) ─────────► allowed release keys, repo id, expiry
-       └─ index.json  signature (release key) ─► per version: manifest sha256/size, packed, delta
+  └─ keys.json      signature (root) ─────────► release keys + their channels, repo id, expiry
+       └─ channels/<c>/index.json  signature (release key, delegated for c)
+                      ─────────────────────────► channel, per version: manifest sha256/size, packed, delta
             └─ manifest  sha256 ───────────────► per node: content hash, recipes, blob hash + size
                  └─ blob  sha256 ──────────────► decoded with held sources ─► result sha256
 ```
@@ -180,9 +226,11 @@ root public key (shipped with the client)
   sizes; `keys.json`/`index.json`: 16 MiB). Oversize responses fail at once and are not retried.
 - Retail reads are hash-checked against the client's index, so a changed install cannot put wrong
   content into the store.
-- Rollback: a client refuses an index older than one it has seen; expiry bounds how long a stale
-  index is accepted.
-- Limits: a stolen release key can sign until the root re-delegates; there is no revocation list or
+- Rollback: a client refuses an index older than one it has seen for the same channel; expiry bounds
+  how long a stale index is accepted. An index cannot be replayed into another channel (the channel is
+  in the signed payload).
+- Channel scoping: a key delegated only for `develop` cannot sign `stable`.
+- Limits: a stolen release key can sign its channels until the root re-delegates; there is no revocation list or
   root rotation yet; the root public key must ship with the client.
 
 ## 8. Invariants
@@ -201,6 +249,9 @@ Rules the code keeps; changes must not break them (most are covered by tests, se
    when no tree references them; the current version is never removed.
 7. Publishing is deterministic and idempotent: the same versions give the same manifests and blobs.
 8. Version resolution has no ties: one CSV row per (fileId, version), the highest row id wins.
+9. Published versions never change content; channels move forward by adding versions.
+10. `gc` never deletes an object a listed manifest or index references, never deletes anything when
+    its mark is incomplete, and never deletes an object unreferenced for less than the grace period.
 
 ## 9. Code map
 
@@ -211,11 +262,12 @@ src/
   util.rs          hashes, path checks, atomic writes, zip reads
   codec.rs         zstd (with prefix) and bsdiff, both directions
   leak.rs          retail window index (compliance measurement)
-  legacy/          inputs: history (CSV rows, parts, classification), retail (inventories,
+  legacy/          inputs: history (CSV rows, parts, classification), release (versions from an
+                   fa repo tree), retail (inventories,
                    RetailIndex), mount (version resolution, mount plan), derived (derived sources)
   repo/            format (manifest, recipes, validation), sign (keys, index, trust),
-                   transport (directory, HTTP, S3 with SigV4; size-capped gets)
-  publish/         mod (stages 1-5), gate, index (stage 6: packing, signing), push
+                   transport (directory, HTTP, S3 with SigV4; size-capped gets, list, delete)
+  publish/         mod (stages 1-5), gate, index (stage 6: packing, signing, retention), push, gc
   client/          mod (install), manifest (fetch + delta chains), resolver, store, trees
   verify.rs        installed tree vs. reference built from the legacy zips (development)
   analysis/        measurement commands (phases 1-3); not needed by publish or install
@@ -232,9 +284,12 @@ share only `repo::format` and `repo::sign`. `analysis` depends on the shared lay
 |---|---|---|
 | Unit | next to the code | hashes, paths, codecs, window sampling, CSV rows and version resolution, whitelists, manifest validation, resolver, store, signing, SigV4, manifest cache |
 | End to end | `tests/e2e.rs` | publish → install → verify on a synthetic two-edition game (`tests/common/mod.rs`): updates, fresh installs through the exe chain, manifest deltas, signature attacks, damage and hostile input, the gate, push and HTTP, store limits, the CLI binary |
-| S3 | `tests/s3.rs` | push and install through a mock S3 that re-checks every SigV4 signature |
+| Channels and gc | `tests/channels.rs` | two channels sharing blobs, channel-scoped keys, retention, gc grace period, fail-closed mark, check |
+| S3 | `tests/s3.rs` | push, install and gc through a mock S3 that re-checks every SigV4 signature |
 | Analyses | `tests/analysis_smoke.rs` | every measurement command runs on the synthetic game |
 | Real data | `scripts/e2e-real.sh` | signed publish and install + verify on the real Steam and GOG installs |
+| fa repo | `scripts/fa-repo-test.sh` | stable from git tags (manifests identical to the legacy ones, verified against the legacy files), develop CI rounds from a branch with retention, push, gc and a follower |
+| Release trees | `tests/release.rs` | a tree equal to the shipped files gives the same manifest; a new version from a tree, missing folders inherited |
 
 The synthetic game is generated noise, so tests contain no retail content and run anywhere in a few
 seconds. Keep it covering every recipe kind when adding features.
@@ -250,3 +305,6 @@ seconds. Keep it covering every recipe kind when adding features.
   behind, previous-version chains for overlay files (only the exe has chains today), stored exe
   checkpoints to shorten fresh installs (1.3 GB peak memory over the full history).
 - **Key management.** Revocation, root rotation, threshold signatures.
+- **Cross-channel patch bases and per-build exes.** Develop builds patching against the latest stable
+  release, the publisher taking earlier content from the repository instead of one input run, and an
+  exe per develop build (DESIGN-NEXT.md 4.14).

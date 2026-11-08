@@ -75,20 +75,22 @@ deltaforge-nx scan-faf
 #    extra patch sources. Without it publish uses same-path sources only and more recipes fail the gate.
 deltaforge-nx compliance
 
-# 4. Keys, once. The root key signs only keys.json: keep root.key offline. The release key signs
-#    every index.json and lives with the publisher.
+# 4. Keys, once. The root key signs only keys.json: keep root.key offline. Release keys sign the
+#    channel indexes and live with the publisher; a CI key may be limited to develop.
 deltaforge-nx keygen --out keys/root          # writes keys/root.key + keys/root.pub
 deltaforge-nx keygen --out keys/release
-deltaforge-nx delegate --root-key keys/root.key --release-pub keys/release.pub --out work/repo/keys.json
+deltaforge-nx keygen --out keys/ci
+deltaforge-nx delegate --root-key keys/root.key --out work/repo/keys.json \
+    --release-pub keys/release.pub --release-pub keys/ci.pub=develop
 
-# 5. Publish. One run with all versions: the exe chain then has a single retail anchor.
-#    197 versions with rows, 3608..3840:
+# 5. Publish into the stable channel (the default). One run with all versions: the exe chain then
+#    has a single retail anchor. 197 versions with rows, 3608..3840:
 VERSIONS=$(cut -d, -f3 data/updates_faf_files.csv | awk '$1 >= 3608' | sort -nu | paste -sd,)
 deltaforge-nx publish --repo work/repo --versions "$VERSIONS" --sign-key keys/release.key \
     --max-leak 131072 --leak-report out/leak_gate.csv
 #    Fails if the compliance gate leaves an edition without a usable recipe; the report names them.
 
-# 6. Optional: upload to an S3-compatible bucket (blobs first, index.json last)
+# 6. Optional: upload to an S3-compatible bucket (blobs first, channel indexes last; never deletes)
 export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
 deltaforge-nx push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
 #    ... or serve the directory over HTTP for a test:
@@ -96,9 +98,10 @@ python3 -m http.server -d work/repo 8080 &
 
 # 7. Client: install a version against a local retail install. --repo is a directory, an
 #    http(s) URL or s3://bucket/prefix; only keys/root.pub has to ship with the client.
+#    --channel defaults to stable, --version to the channel's newest.
 deltaforge-nx install --repo http://localhost:8080 --pubkey keys/root.pub \
     --retail "$STEAM" --work work/client-steam --version 3840
-#    -> work/client-steam/trees/3840/ (overlay files) + mounts.json (what to mount, in order)
+#    -> work/client-steam/trees/stable/3840/ (overlay files) + mounts.json (what to mount, in order)
 deltaforge-nx install --repo http://localhost:8080 --pubkey keys/root.pub \
     --retail "$STEAM" --work work/client-steam --version 3838   # a replay: reuses the store, downloads only what differs
 
@@ -111,7 +114,34 @@ publishing is deterministic, existing blobs are not rewritten, unchanged manifes
 and delta blobs, and the index sequence increases. A run with only the new version would give its exe
 a fresh retail anchor instead of a patch from the previous build. Re-sign at least every
 `--index-valid-days` (default 30) by publishing again, or clients refuse the expired index.
-Then `push` again. A new release key only needs a new `delegate` with the root key.
+Then `push` again. A new release key only needs a new `delegate` with the root key; `delegate`
+writes the complete list, so name every key that should keep signing.
+
+**A develop channel.** Snapshots are builds with increasing numbers in their own channel; the
+newest N stay, older ones are dropped from the index and later garbage-collected. Blobs are shared
+with stable, so content both channels have is stored and downloaded once.
+
+```sh
+# each CI run: the retained window of builds in one run (until the release importer exists)
+deltaforge-nx publish --repo work/repo --channel develop --keep 10 --versions "$WINDOW" \
+    --sign-key keys/ci.key --index-valid-days 7
+deltaforge-nx push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
+
+# garbage collection, in the same job (never concurrently with publish or push)
+deltaforge-nx gc --repo s3://bucket/faf --s3-endpoint https://s3.example.org            # dry run
+deltaforge-nx gc --repo s3://bucket/faf --s3-endpoint https://s3.example.org --delete   # after 24 h grace
+deltaforge-nx gc --repo work/repo --delete                                               # publisher copy too
+
+# player
+deltaforge-nx install --repo https://cdn.example/faf --pubkey keys/root.pub --retail "$STEAM" \
+    --work work/client-steam --channel develop
+```
+
+`gc` deletes an object only after it has been unreferenced for `--grace-hours` (default 24, so
+clients that fetched an older index can finish), refuses to delete anything if an index or listed
+manifest cannot be read, and never touches keys outside `blobs/` and `channels/`. `gc --check` fails
+if a referenced object is missing or has a wrong size (it compares sizes, not contents). Stable
+produces garbage only after republishing with other settings, an input fix or an aborted push.
 
 `scripts/e2e-real.sh` runs steps 4, 5, 7 and 8 for a few versions on both editions.
 
@@ -126,14 +156,24 @@ invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NE
   CSV, `--exe-anchor-every N` adds periodic retail anchors to the exe chain. The index expires after
   `--index-valid-days` (default 30); publish again to re-sign. Without `--sign-key` the index is
   unsigned and clients need `--insecure`.
+- `publish`: `--channel` (default `stable`) and `--keep N` (retention, default 0 = keep all). A
+  directory with the layout from before channels (`index.json` at the top) is refused: publish into a
+  new one. Manifests a channel already has are never changed unless `--rewrite` is given.
+- `--release <version>=<dir>[:<exe>]` (repeatable, `publish` and `verify`): a version from an fa repo
+  tree instead of the legacy files, e.g. `git -C ../fa archive 3719 | tar -x -C work/fa-3719` and
+  `--release 3719=work/fa-3719`. Folders become parts as in the deployment; missing folders and a
+  missing exe keep the previous version's.
 - `install`: `--pubkey <root public key>` is required (or `--insecure` for development).
-  `--cache-mb` limits the content store (default 3072, 0 = unlimited), `--keep-trees` the number of
-  version trees kept (default 3); `--rescan` re-indexes the retail install.
+  `--channel` (default `stable`), `--version` (default: the channel's newest). `--cache-mb` limits the
+  content store (default 3072, 0 = unlimited), `--keep-trees` the number of version trees kept per
+  channel (default 3); `--rescan` re-indexes the retail install.
+- `delegate`: `--release-pub <key>[=<channel>,...]`, repeatable; without channels a key may sign all.
 - `<repo>` is a directory, `http(s)://host/base` or `s3://bucket/prefix`. For S3 give `--s3-endpoint`
   (or `$AWS_ENDPOINT_URL`) and optionally `--s3-region` (or `$AWS_REGION`); URLs are path-style
   (MinIO, R2, Ceph). Requests are signed with AWS Signature V4 if `AWS_ACCESS_KEY_ID` /
   `AWS_SECRET_ACCESS_KEY` (and optionally `AWS_SESSION_TOKEN`) are set, otherwise anonymous.
-- `verify` needs the legacy files: a development check, not for players.
+- `verify` needs the legacy files: a development check, not for players (`--channel`, default `stable`).
+- `gc`: `--repo` (directory or `s3://`), `--delete`, `--grace-hours`, `--check`.
 
 ## Measurement commands
 
@@ -168,4 +208,5 @@ Code map and test levels: [`ARCHITECTURE.md`](ARCHITECTURE.md) sections 9 and 10
 cargo test --release                      # unit + end-to-end tests on a synthetic game, about 5 s
 cargo llvm-cov --release --summary-only   # line coverage (about 90 %); --html for a browsable report
 scripts/e2e-real.sh                       # publish, install, verify on the real inputs (VERSIONS=..., FRESH=1)
+scripts/fa-repo-test.sh                   # stable from fa tags, develop CI rounds with retention + gc (FA=../fa)
 ```

@@ -56,5 +56,6 @@ done; results and open items are in DESIGN-NEXT.md, the architecture in ARCHITEC
 current when changing components, formats or invariants), the command list in README.md. Code map: module
 docs in `src/lib.rs` (library: legacy, repo, publish, client, verify, analysis; `src/main.rs` is only
 the CLI). Tests: `cargo test --release` (unit tests + end to end on a synthetic game in `tests/`, no
-retail content needed, ~3 s); `scripts/e2e-real.sh` runs the same cycle on the real inputs. Keep the
+retail content needed, ~3 s); `scripts/e2e-real.sh` runs the same cycle on the real inputs;
+`scripts/fa-repo-test.sh` builds stable and develop releases from the fa repo clone (`--release`). Keep the
 synthetic world (`tests/common/mod.rs`) covering every recipe kind when adding features.

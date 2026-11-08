@@ -1,11 +1,15 @@
 //! The repository's data format: what `publish` writes and `install` reads.
 //!
 //! ```text
-//! keys.json                  root-signed list of release keys          (see repo::sign)
-//! index.json                 release-signed list of manifests + hashes (see repo::sign)
-//! manifests/<version>.json   Manifest (this file)
-//! blobs/<sha256 hex>         recipe payloads, named by their content hash
+//! keys.json                              root-signed list of release keys and their channels (repo::sign)
+//! channels/<channel>/index.json          release-signed list of the channel's manifests (repo::sign)
+//! channels/<channel>/manifests/<v>.json  Manifest (this file)
+//! blobs/<sha256 hex>                     recipe payloads, named by their content hash (all channels)
+//! gc-state.json                          publisher-side gc bookkeeping (publish::gc), never read by clients
 //! ```
+//!
+//! A channel is a named line of versions (`stable`, `develop`, ...) with its own index. Versions never
+//! change content; a channel moves forward by adding versions, and retention drops old ones.
 //!
 //! A manifest describes one FAF version as an *overlay* on top of the player's own retail install:
 //! the entries the engine sees that retail does not already provide, each with the recipes that can
@@ -24,6 +28,40 @@ pub const EXE_PATH: &str = "bin/forgedalliance.exe";
 
 /// File the client writes next to the overlay entries; no entry may use this path.
 pub const MOUNTS_FILE: &str = "mounts.json";
+
+/// Channel used when none is given.
+pub const DEFAULT_CHANNEL: &str = "stable";
+
+/// Publisher-side gc bookkeeping at the repository root.
+pub const GC_STATE: &str = "gc-state.json";
+
+/// `[a-z][a-z0-9-]{0,31}`: safe as a path component and as an object key part, and never numeric (so a
+/// channel directory cannot be confused with a version directory).
+pub fn valid_channel(c: &str) -> bool {
+    c.len() <= 32 && c.starts_with(|ch: char| ch.is_ascii_lowercase()) && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+pub fn check_channel(c: &str) -> Result<()> {
+    if !valid_channel(c) {
+        bail!("bad channel name {c:?} (lowercase letters, digits and '-', starting with a letter, at most 32)");
+    }
+    Ok(())
+}
+
+/// `channels/<c>`
+pub fn channel_dir(c: &str) -> String {
+    format!("channels/{c}")
+}
+
+/// `channels/<c>/index.json`
+pub fn index_key(c: &str) -> String {
+    format!("channels/{c}/index.json")
+}
+
+/// `channels/<c>/manifests/<v>.json`
+pub fn manifest_key(c: &str, v: &str) -> String {
+    format!("channels/{c}/manifests/{v}.json")
+}
 
 /// Upper bound for one content (the largest real one is the ~13 MB exe); keeps a manifest from driving
 /// absurd allocations in the client.
@@ -154,6 +192,17 @@ mod tests {
 
     fn manifest(entries: Vec<Node>, mounted: Vec<&str>) -> Manifest {
         Manifest { format: MANIFEST_FORMAT, version: 1, mounted_retail: mounted.into_iter().map(String::from).collect(), entries, aux: vec![] }
+    }
+
+    #[test]
+    fn channel_names() {
+        for ok in ["stable", "develop", "beta-2", "a"] {
+            assert!(valid_channel(ok), "{ok}");
+        }
+        for bad in ["", "3840", "Stable", "dev/x", "../x", "-x", ".del-x", &"a".repeat(33)] {
+            assert!(!valid_channel(bad), "{bad}");
+        }
+        assert_eq!(manifest_key("develop", "7"), "channels/develop/manifests/7.json");
     }
 
     #[test]

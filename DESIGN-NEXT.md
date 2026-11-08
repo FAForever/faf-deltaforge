@@ -359,6 +359,90 @@ part of the test suite.
 comparison; reverse and skip manifest deltas; previous-version chains for overlay files; key
 revocation and root rotation.
 
+### 4.14 Channels and server-side clean-up (Nov 2026)
+
+**Problem.** FAF has two kinds of releases. *Stable* releases from the fa repo are numbered versions
+that must stay installable for replays. *fafdevelop* is a snapshot of the development state: each new
+snapshot replaces the previous one. In the legacy system those files are overwritten in place. A
+repository that only ever adds versions would fill with dead develop snapshots. A repository whose
+versions change content would break everything that relies on immutability: content-addressed
+caching, manifest deltas, the client's held manifests, and rollback protection.
+
+**Decision: channels with immutable builds.** A repository has named channels (`stable`, `develop`,
+...). Each channel has its own signed index and manifests. All channels share one blob store, so
+content that develop and stable have in common is stored and downloaded once.
+
+- A develop snapshot is a new **build** with its own increasing number (e.g. the CI build number).
+  "Overriding" means publishing build n+1, never rewriting build n. The newest listed build is the
+  channel's latest; a client that asks for no version gets it. A revert is published as a new build
+  with the old content, so the sequence and build numbers only ever go up.
+- **Retention** per channel: `publish --keep N` lists only the N newest builds in the channel's index.
+  Stable keeps everything (the default). As a side effect, the last N develop builds stay installable,
+  so recent develop replays become reproducible.
+- **Channel-scoped keys.** `keys.json` says which channels each release key may sign. A CI key that may
+  sign `develop` cannot sign `stable`, so a leaked CI key cannot touch the stable channel.
+- **The client** keeps trust state, held manifests and trees per channel. The tree count limit
+  applies per channel, so following develop does not push stable trees out of the cache. The store is
+  shared, so switching between channels downloads only what differs.
+
+**Decision: garbage collection on the server.** Publishing never deletes. Retention drops builds from
+an index, and their blobs then become garbage. `gc` removes them:
+
+- **Mark:** live objects are `keys.json`, every channel's `index.json`, every listed manifest with
+  its packed and delta blobs, and every blob a recipe of a listed manifest references (entries and aux
+  nodes). Blobs are shared, so the mark covers all channels at once.
+- **Sweep with a grace period.** A client may have fetched an index just before a build was dropped.
+  Also, `publish` uploads blobs before the index that references them. So an object is deleted only
+  after it has been unreferenced for longer than a grace period (default 24 h). `gc` records when it
+  first saw each object unreferenced (`gc-state.json` in the repository) and forgets objects that
+  become referenced again.
+- **Fail closed.** If any channel index or listed manifest is missing, unreadable or does not match its
+  signed hash, `gc` deletes nothing: an incomplete mark would delete live blobs.
+- **Dry run by default.** `--delete` applies the sweep. `--check` reports missing references and blobs
+  whose size differs from what the manifest says, i.e. it checks that the repository is complete.
+- **One writer.** Object storage has no locks, so `publish`, `push` and `gc` for a repository run as
+  one serialised job.
+
+Expected garbage (measured on the local repositories, section 4.13): stable produces almost none,
+because one-run publishes are deterministic (0 unreferenced blobs in all six test repositories).
+Stable needs `gc` only after a republish with other settings, an input fix, or an aborted push.
+Develop produces garbage with every build that falls out of retention. The repository then holds
+blobs for the retained builds, not for the whole history.
+
+**Releases from the fa repo.** New releases have no legacy files or MD5 rows. `publish --release
+<version>=<dir>` takes a source tree instead (e.g. `git archive <tag>`): each top-level folder that has
+a part in `updates_faf.csv` becomes that part, as the deployment zips it, and `init_faf.lua` becomes the
+init file. A part whose folder the tree lacks is not supplied, so the previous one stays current. That
+also matches the deployment: `modules` left the fa repo long ago, but every version up to 3840 still
+mounts `modules.3677.nxt`. The first test run, which treated a release as a full snapshot, missed
+exactly those 14 files.
+
+**Published manifests never change.** A develop CI run publishes the retained window, so earlier builds
+are patch bases for the new one. Without a guard, the oldest build of each window loses its
+previous-build recipes and its manifest changes. Followers then lose their delta base and fetch the
+full packed manifest (0.33 MB instead of a few KB). `publish` therefore keeps a channel's existing
+manifests and writes only new ones; `--rewrite` replaces them deliberately (other settings, fixed
+inputs).
+
+**Test against the fa repo** (`scripts/fa-repo-test.sh`, local clone at Dec 2020):
+
+- *Stable from git tags 3715..3719.* Manifests are byte-identical to those published from the shipped
+  legacy files. Every version installs and verifies against the legacy files (not the git trees) on
+  Steam and GOG. So the shipped parts are exactly the deployment of the tag, for these versions.
+- *Develop from `deploy/fafdevelop`* (every 5th of 27 commits after 3719 plus the tip, as builds
+  20001..20006, keep 3, one CI round each: publish, push to a mirror, gc, follower update, verify).
+  The mirror stays at 95 MB (about 3,860 blobs) once retention starts. Each gc deletes the 1.6 MB
+  that only the dropped build used. Every follower update is a manifest delta and downloads under
+  0.01 MB of content. After all rounds, stable 3719 still installs from scratch from the mirror and
+  verifies.
+
+**Deferred: patch bases across channels.** A develop build should also patch against the latest
+stable release, since most develop files equal stable or differ slightly. That needs the publisher to
+take earlier content from the repository instead of from one input run. Until then a develop CI run
+includes the retained window of builds. Develop builds also have no exe of their own yet (the fa repo
+does not contain it): without `:<exe>` in `--release`, the newest legacy exe applies. The develop test
+uses the tree's `init_faf.lua`, because `init_fafdevelop.lua` is a developer-mode init.
+
 ## 5. Test field (Rust)
 
 Goal: measure every assumption above with real data before building the product.

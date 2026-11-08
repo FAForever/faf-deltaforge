@@ -14,17 +14,17 @@ use std::path::{Path, PathBuf};
 
 fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> Result<InstallReport> {
     let key = w.root_key();
-    client::install(repo, &InstallOptions { retail_root: retail, work, version, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) })
+    client::install(repo, &InstallOptions { retail_root: retail, work, channel: "stable", version: Some(version), cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) })
 }
 
 fn assert_verified(w: &World, retail: &Path, work: &Path, version: u32) {
-    let r = verify(&w.inputs, retail, work, version).unwrap();
+    let r = verify(&w.inputs, retail, work, "stable", version).unwrap();
     assert!(r.ok(), "version {version}: {r:?}");
     assert_eq!(r.exe_ok, Some(true));
 }
 
 fn manifest(w: &World, v: u32) -> Manifest {
-    serde_json::from_slice(&std::fs::read(w.repo.join(format!("manifests/{v}.json"))).unwrap()).unwrap()
+    serde_json::from_slice(&std::fs::read(w.repo.join(format!("channels/stable/manifests/{v}.json"))).unwrap()).unwrap()
 }
 
 fn entry<'a>(m: &'a Manifest, path: &str) -> Option<&'a Node> {
@@ -92,7 +92,7 @@ fn manifests_travel_as_deltas() {
     let w = World::new("mdelta");
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
-    let idx = sign::read_index(&w.repo).unwrap();
+    let idx = sign::read_index(&w.repo, "stable").unwrap();
     for v in ["100", "101", "102"] {
         let e = &idx.versions[v];
         assert!(e.packed.as_ref().unwrap().size < e.size, "{v}: packed smaller than plain");
@@ -117,7 +117,7 @@ fn manifests_travel_as_deltas() {
     // a damaged held manifest is never used as a base
     let work = w.work("c");
     install(&w, &local, &w.steam, &work, 100).unwrap();
-    let held = work.join("manifests/100.json");
+    let held = work.join("manifests/stable/100.json");
     let mut b = std::fs::read(&held).unwrap();
     b[20] ^= 1;
     std::fs::write(&held, b).unwrap();
@@ -136,12 +136,17 @@ fn manifests_travel_as_deltas() {
     // republishing the same versions reproduces the same manifests and reuses every packed/delta blob
     let before = std::fs::read_dir(w.repo.join("blobs")).unwrap().count();
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
-    assert_eq!(sign::read_index(&w.repo).unwrap().versions, idx.versions);
+    assert_eq!(sign::read_index(&w.repo, "stable").unwrap().versions, idx.versions);
     assert_eq!(std::fs::read_dir(w.repo.join("blobs")).unwrap().count(), before);
-    // republishing 101 alone changes its manifest (its exe becomes an anchor): 101 and the delta
-    // 101 -> 102 are rebuilt, 100 is reused
-    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[101])).unwrap();
-    let now = sign::read_index(&w.repo).unwrap().versions;
+    // republishing 101 alone would change its manifest (its exe becomes an anchor): kept as published
+    let r = publish::publish(&w.inputs, &w.repo, &w.publish_config(&[101])).unwrap();
+    assert_eq!((r.written.clone(), r.kept.clone()), (vec![], vec![101]));
+    assert_eq!(sign::read_index(&w.repo, "stable").unwrap().versions, idx.versions);
+    // with --rewrite it is replaced: 101 and the delta 101 -> 102 are rebuilt, 100 is reused
+    let mut rw = w.publish_config(&[101]);
+    rw.rewrite = true;
+    assert_eq!(publish::publish(&w.inputs, &w.repo, &rw).unwrap().written, [101]);
+    let now = sign::read_index(&w.repo, "stable").unwrap().versions;
     assert_eq!(now["100"], idx.versions["100"]);
     assert_ne!(now["101"].sha256, idx.versions["101"].sha256);
     assert_eq!(now["102"].packed, idx.versions["102"].packed);
@@ -158,19 +163,19 @@ fn old_trees_are_pruned_and_rebuilt_from_the_store() {
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
     let (work, key) = (w.work("a"), w.root_key());
-    let inst = |v: u32| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, version: v, cache_limit: 0, rescan: false, keep_trees: 2, root_key: Some(&key) }).unwrap();
+    let inst = |v: u32| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, channel: "stable", version: Some(v), cache_limit: 0, rescan: false, keep_trees: 2, root_key: Some(&key) }).unwrap();
     let trees = || -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(work.join("trees")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> = std::fs::read_dir(work.join("trees/stable")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
     };
     assert!(inst(100).trees_pruned.is_empty());
     inst(101);
-    assert_eq!(inst(102).trees_pruned, [100]);
+    assert_eq!(inst(102).trees_pruned, ["stable/100"]);
     assert_eq!(trees(), ["101", "102"]);
     // replay of the pruned version: tree rebuilt from the store, nothing downloaded; 101 is now the oldest
     let r = inst(100);
-    assert_eq!((r.downloaded, r.manifest_via, r.trees_pruned.clone()), (0, Via::Cached, vec![101]));
+    assert_eq!((r.downloaded, r.manifest_via, r.trees_pruned.clone()), (0, Via::Cached, vec!["stable/101".to_string()]));
     assert_eq!(trees(), ["100", "102"]);
     assert_verified(&w, &w.steam, &work, 100);
     // reinstalling the current version keeps it (it is never pruned)
@@ -186,20 +191,20 @@ fn store_limit_removes_whole_trees_only() {
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
     let (work, key) = (w.work("a"), w.root_key());
-    let inst = |v: u32, cache_limit: u64, keep_trees: usize| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, version: v, cache_limit, rescan: false, keep_trees, root_key: Some(&key) }).unwrap();
+    let inst = |v: u32, cache_limit: u64, keep_trees: usize| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, channel: "stable", version: Some(v), cache_limit, rescan: false, keep_trees, root_key: Some(&key) }).unwrap();
     let size = |h: &String| std::fs::metadata(work.join("store").join(hash_hex(h))).unwrap().len();
     let sum = |s: &HashSet<String>| s.iter().map(size).sum::<u64>();
     let trees = || -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(work.join("trees")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> = std::fs::read_dir(work.join("trees/stable")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
     };
-    let intact = |v: u32| contents_of(&work, v).unwrap().iter().all(|h| work.join("store").join(hash_hex(h)).exists());
+    let intact = |v: u32| contents_of(&work, "stable", v).unwrap().iter().all(|h| work.join("store").join(hash_hex(h)).exists());
 
     for v in VERSIONS {
         inst(v, 0, 0);
     }
-    let (c100, c101, c102) = (contents_of(&work, 100).unwrap(), contents_of(&work, 101).unwrap(), contents_of(&work, 102).unwrap());
+    let (c100, c101, c102) = (contents_of(&work, "stable", 100).unwrap(), contents_of(&work, "stable", 101).unwrap(), contents_of(&work, "stable", 102).unwrap());
     let all: HashSet<String> = c100.iter().chain(&c101).chain(&c102).cloned().collect();
     let newer: HashSet<String> = c101.union(&c102).cloned().collect();
     let (total, total_newer, total_102) = (sum(&all), sum(&newer), sum(&c102));
@@ -207,14 +212,14 @@ fn store_limit_removes_whole_trees_only() {
     // just below the total: the oldest tree goes as a whole; then only as much of what it alone used is
     // evicted as the limit requires (the rest stays cached)
     let r = inst(102, total - 1, 0);
-    assert_eq!(r.trees_pruned, [100]);
+    assert_eq!(r.trees_pruned, ["stable/100"]);
     assert!(r.evicted.0 >= 1 && r.store_bytes < total && r.store_bytes >= total_newer, "{r:?}");
     assert_eq!(trees(), ["101", "102"]);
     assert!(intact(101) && intact(102), "every remaining tree's contents stay in the store");
 
     // only the current version fits: every other tree goes, the current one stays complete
     let r = inst(102, total_102, 0);
-    assert_eq!((r.trees_pruned.clone(), r.store_bytes), (vec![101], total_102));
+    assert_eq!((r.trees_pruned.clone(), r.store_bytes), (vec!["stable/101".to_string()], total_102));
     assert_eq!(trees(), ["102"]);
     assert_verified(&w, &w.steam, &work, 102);
 
@@ -226,23 +231,26 @@ fn store_limit_removes_whole_trees_only() {
     // a tree of plain copies (no hard links: other filesystems) keeps its contents referenced
     inst(100, 0, 0);
     inst(101, 0, 0);
-    for e in walkdir::WalkDir::new(work.join("trees/101")).into_iter().map(|e| e.unwrap()).filter(|e| e.file_type().is_file() && e.file_name() != "mounts.json") {
+    for e in walkdir::WalkDir::new(work.join("trees/stable/101")).into_iter().map(|e| e.unwrap()).filter(|e| e.file_type().is_file() && e.file_name() != "mounts.json") {
         let b = std::fs::read(e.path()).unwrap();
         std::fs::remove_file(e.path()).unwrap();
         std::fs::write(e.path(), b).unwrap();
     }
     let r = inst(102, total_newer, 2);
-    assert_eq!(r.trees_pruned, [100]);
+    assert_eq!(r.trees_pruned, ["stable/100"]);
     assert!(intact(101), "copied tree 101 still has its contents in the store");
     assert_eq!(inst(101, 0, 0).downloaded, 0);
 
-    // incomplete trees (no mounts.json) and leftovers of failed removals are cleaned up
-    std::fs::create_dir_all(work.join("trees/99/lua")).unwrap();
-    std::fs::write(work.join("trees/99/lua/x.lua"), b"x").unwrap();
-    std::fs::create_dir_all(work.join("trees/.del-98-1-1")).unwrap();
+    // incomplete trees (no mounts.json), leftovers of failed removals and trees of the layout before
+    // channels are cleaned up
+    std::fs::create_dir_all(work.join("trees/stable/99/lua")).unwrap();
+    std::fs::write(work.join("trees/stable/99/lua/x.lua"), b"x").unwrap();
+    std::fs::create_dir_all(work.join("trees/stable/.del-98-1-1")).unwrap();
+    std::fs::create_dir_all(work.join("trees/97/lua")).unwrap();
     let r = inst(102, 0, 0);
-    assert_eq!(r.trees_pruned, [99]);
+    assert_eq!(r.trees_pruned, ["97", "stable/99"]);
     assert_eq!(trees(), ["101", "102"]);
+    assert!(!work.join("trees/97").exists());
 }
 
 #[test]
@@ -254,9 +262,9 @@ fn signature_attacks_are_rejected() {
     let s1 = install(&w, &local, &w.steam, &work, 100).unwrap().sequence.unwrap();
 
     // tampered manifest (the plain file, for a client that has to fall back to it) and tampered packed blob
-    let idx = sign::read_index(&w.repo).unwrap();
+    let idx = sign::read_index(&w.repo, "stable").unwrap();
     let packed = w.repo.join("blobs").join(hash_hex(&idx.versions["100"].packed.as_ref().unwrap().blob));
-    let (good_packed, mp) = (std::fs::read(&packed).unwrap(), w.repo.join("manifests/100.json"));
+    let (good_packed, mp) = (std::fs::read(&packed).unwrap(), w.repo.join("channels/stable/manifests/100.json"));
     let good = std::fs::read(&mp).unwrap();
     std::fs::write(&packed, &good_packed[..good_packed.len() - 1]).unwrap();
     assert!(err_text(install(&w, &local, &w.steam, &w.work("t1"), 100)).contains("corrupt"));
@@ -270,27 +278,27 @@ fn signature_attacks_are_rejected() {
     std::fs::write(&mp, &good).unwrap();
 
     // rollback: an older index after the client has seen a newer one
-    let old_index = std::fs::read(w.repo.join("index.json")).unwrap();
+    let old_index = std::fs::read(w.repo.join("channels/stable/index.json")).unwrap();
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&[101])).unwrap();
     let s2 = install(&w, &local, &w.steam, &work, 101).unwrap().sequence.unwrap();
     assert!(s2 > s1);
-    let new_index = std::fs::read(w.repo.join("index.json")).unwrap();
-    std::fs::write(w.repo.join("index.json"), &old_index).unwrap();
+    let new_index = std::fs::read(w.repo.join("channels/stable/index.json")).unwrap();
+    std::fs::write(w.repo.join("channels/stable/index.json"), &old_index).unwrap();
     assert!(err_text(install(&w, &local, &w.steam, &work, 100)).contains("rollback"));
-    std::fs::write(w.repo.join("index.json"), &new_index).unwrap();
+    std::fs::write(w.repo.join("channels/stable/index.json"), &new_index).unwrap();
 
     // a key the root has not delegated: publish refuses, and a hand-signed index is rejected
     let mut rogue_cfg = w.publish_config(&[100]);
     rogue_cfg.sign.key = Some(w.keys.join("rogue.key"));
     assert!(err_text(publish::publish(&w.inputs, &w.repo, &rogue_cfg)).contains("not delegated"));
     let rogue = sign::load_signing_key(&w.keys.join("rogue.key")).unwrap();
-    sign::make_index(&w.repo, &rogue, "faf", 30, sign::manifest_entries(&w.repo).unwrap()).unwrap();
+    sign::make_index(&w.repo, "stable", &rogue, "faf", 30, sign::manifest_entries(&w.repo, "stable").unwrap()).unwrap();
     assert!(err_text(install(&w, &local, &w.steam, &work, 101)).contains("not delegated"));
-    std::fs::write(w.repo.join("index.json"), &new_index).unwrap();
+    std::fs::write(w.repo.join("channels/stable/index.json"), &new_index).unwrap();
 
     // a client that trusts another root
     let other = sign::load_public_key(&w.keys.join("rogue.pub").display().to_string()).unwrap();
-    let o = InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&other) };
+    let o = InstallOptions { retail_root: &w.steam, work: &work, channel: "stable", version: Some(101), cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&other) };
     assert!(err_text(client::install(&local, &o)).contains("not signed by the trusted root key"));
 
     // an expired index
@@ -329,7 +337,7 @@ fn client_handles_damage_and_hostile_input() {
     install(&w, &local, &w.steam, &work, 100).unwrap();
     let stored = work.join("store").join(hash_hex(&new_lua.hash));
     let len = std::fs::metadata(&stored).unwrap().len() as usize;
-    std::fs::write(work.join("trees/100/lua/new.lua"), vec![0u8; len]).unwrap();
+    std::fs::write(work.join("trees/stable/100/lua/new.lua"), vec![0u8; len]).unwrap();
     install(&w, &local, &w.steam, &work, 101).unwrap();
     assert_verified(&w, &w.steam, &work, 101);
 
@@ -344,11 +352,11 @@ fn client_handles_damage_and_hostile_input() {
 
     // a hostile manifest cannot write outside the tree, even with --insecure
     let evil = w.root.join("evil-repo");
-    std::fs::create_dir_all(evil.join("manifests")).unwrap();
+    std::fs::create_dir_all(evil.join("channels/stable/manifests")).unwrap();
     let mut m = manifest(&w, 100);
     m.entries[0].path = "../../../escaped.txt".into();
-    std::fs::write(evil.join("manifests/100.json"), serde_json::to_vec(&m).unwrap()).unwrap();
-    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), version: 100, cache_limit: 0, rescan: false, keep_trees: 0, root_key: None };
+    std::fs::write(evil.join("channels/stable/manifests/100.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), channel: "stable", version: Some(100), cache_limit: 0, rescan: false, keep_trees: 0, root_key: None };
     assert!(err_text(client::install(&Repo::Local(evil), &o)).contains("bad entry path"));
     assert!(!w.root.join("escaped.txt").exists());
 }
@@ -396,6 +404,12 @@ fn push_and_http_transports() {
         assert_verified(&w, retail, &work, 101);
     }
     assert!(err_text(install(&w, &repo, &w.steam, &w.work("x"), 999)).contains("not listed in the signed index"));
+    // no version: the channel's newest
+    let key = w.root_key();
+    let r = client::install(&repo, &InstallOptions { retail_root: &w.gog, work: &w.work("gog"), channel: "stable", version: None, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) }).unwrap();
+    assert_eq!((r.channel.as_str(), r.version), ("stable", 101));
+    let e = err_text(client::install(&repo, &InstallOptions { retail_root: &w.gog, work: &w.work("gog"), channel: "develop", version: None, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) }));
+    assert!(e.contains("channel 'develop' does not exist"), "{e}");
 }
 
 #[test]
@@ -420,6 +434,9 @@ fn command_line_end_to_end() {
     let mut verify = ["verify", "--retail", &s(&w.gog), "--work", &work, "--version", "101"].map(String::from).to_vec();
     input_args(&mut verify);
     run_cli(&verify, true);
+    run_cli(&["gc", "--repo", &s(&w.repo), "--check"].map(String::from), true);
+    std::fs::remove_file(w.repo.join("channels/stable/manifests/100.json")).unwrap();
+    run_cli(&["gc", "--repo", &s(&w.repo), "--check"].map(String::from), false);
 }
 
 fn run_cli(args: &[String], expect_ok: bool) {

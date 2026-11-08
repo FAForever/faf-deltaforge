@@ -7,8 +7,6 @@
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::client::load_retail_index;
@@ -35,12 +33,12 @@ impl VerifyReport {
     }
 }
 
-pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, version: u32) -> Result<VerifyReport> {
+pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, version: u32) -> Result<VerifyReport> {
     let dir = &inp.legacy_dir;
     let model = inp.model(false)?;
     let retail = load_retail_index(retail_root, work, false)?;
     let pl = plan(&model, dir, version, &retail.archive_names())?;
-    let tree = work.join("trees").join(version.to_string());
+    let tree = work.join("trees").join(channel).join(version.to_string());
 
     // reference: hash of every winning FAF item, read straight from the zips
     let mut per_part: HashMap<usize, Vec<(String, u32)>> = HashMap::new();
@@ -50,13 +48,10 @@ pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, version: u32) -> Re
     let faf_ref: HashMap<String, String> = per_part
         .par_iter()
         .map(|(ri, list)| -> Result<Vec<(String, String)>> {
-            let mut z = zip::ZipArchive::new(BufReader::new(File::open(dir.join(&model.rows[*ri].name))?))?;
+            let mut z = model.open_part(dir, *ri)?;
             let mut out = vec![];
             for (p, idx) in list {
-                let mut f = z.by_index(*idx as usize)?;
-                let mut b = Vec::with_capacity(f.size() as usize);
-                f.read_to_end(&mut b)?;
-                out.push((p.clone(), content_hash(&b)));
+                out.push((p.clone(), content_hash(&z.read(*idx)?)));
             }
             Ok(out)
         })

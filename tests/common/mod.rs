@@ -170,12 +170,15 @@ impl World {
         let repo = root.join("repo");
         deltaforge_nx::repo::sign::delegate(&keys.join("root.key"), &[keys.join("release.pub").display().to_string()], "faf", 365, &repo.join("keys.json")).unwrap();
 
-        let inputs = Inputs { legacy_dir: legacy, files_csv: root.join("files.csv"), logical_csv: root.join("logical.csv"), baselines, roots: vec![steam.clone(), gog.clone()], derived_csv: root.join("derived_sources.csv") };
+        let inputs = Inputs { legacy_dir: legacy, files_csv: root.join("files.csv"), logical_csv: root.join("logical.csv"), baselines, roots: vec![steam.clone(), gog.clone()], derived_csv: root.join("derived_sources.csv"), releases: vec![] };
         World { root, inputs, steam, gog, repo, keys }
     }
 
     pub fn publish_config(&self, versions: &[u32]) -> PublishConfig {
         PublishConfig {
+            channel: "stable".into(),
+            keep: 0,
+            rewrite: false,
             versions: versions.to_vec(),
             level: 3,
             exe_anchor_every: 0,

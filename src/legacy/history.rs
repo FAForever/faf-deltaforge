@@ -7,8 +7,9 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use super::release::Release;
 use super::retail::Entry;
 
 pub struct Row {
@@ -43,6 +44,45 @@ pub struct Part {
     pub is_zip: bool,
     names: Vec<(String, u32, u64, u32)>, // lowercase path, crc, size, zip index
     pub items: Vec<Item>,
+    /// a release folder instead of a zip: the file of each entry index ([`Release`])
+    pub files: Option<Vec<PathBuf>>,
+}
+
+impl Part {
+    /// A part read from a release folder: (lowercase path, crc, size, index) and the file per index.
+    pub(super) fn folder(file_size: u64, names: Vec<(String, u32, u64, u32)>, files: Vec<PathBuf>) -> Part {
+        Part { on_disk: true, md5_ok: None, file_size, is_zip: false, names, items: vec![], files: Some(files) }
+    }
+
+    /// A loose file of a release (init file, exe): no entries.
+    pub(super) fn loose() -> Part {
+        Part { on_disk: true, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![], files: None }
+    }
+
+    /// Whether the engine can mount it (a readable zip or a release folder).
+    pub fn readable(&self) -> bool {
+        self.is_zip || self.files.is_some()
+    }
+}
+
+/// Reads entries of one part by index.
+pub enum PartReader<'a> {
+    Zip(zip::ZipArchive<BufReader<File>>),
+    Files(&'a [PathBuf]),
+}
+
+impl PartReader<'_> {
+    pub fn read(&mut self, idx: u32) -> Result<Vec<u8>> {
+        match self {
+            PartReader::Zip(z) => {
+                let mut f = z.by_index(idx as usize)?;
+                let mut b = Vec::with_capacity(f.size() as usize);
+                f.read_to_end(&mut b)?;
+                Ok(b)
+            }
+            PartReader::Files(f) => super::release::read_file(f.get(idx as usize).ok_or_else(|| anyhow::anyhow!("entry {idx} out of range"))?),
+        }
+    }
 }
 
 /// Rows of `updates_faf_files.csv`. Several rows for the same (fileId, version) are reduced to the one
@@ -97,7 +137,7 @@ fn load_baseline(paths: &[std::path::PathBuf]) -> Result<Vec<Entry>> {
 
 fn load_part(dir: &Path, name: &str, want_md5: &str, check_md5: bool) -> Part {
     let p = dir.join(name);
-    let mut part = Part { on_disk: false, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![] };
+    let mut part = Part { on_disk: false, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![], files: None };
     let Ok(f) = File::open(&p) else { return part };
     part.on_disk = true;
     part.file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -145,8 +185,23 @@ pub struct Model {
     pub id_in_base: Vec<bool>,
 }
 
-pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], check_md5: bool) -> Result<Model> {
-    let rows = read_rows(files_csv)?;
+impl Model {
+    /// Open the part of row `row` for reading entries (`dir`: the legacy directory; release rows carry
+    /// absolute paths).
+    pub fn open_part(&self, dir: &Path, row: usize) -> Result<PartReader<'_>> {
+        match &self.parts[row].files {
+            Some(f) => Ok(PartReader::Files(f)),
+            None => {
+                let p = dir.join(&self.rows[row].name);
+                Ok(PartReader::Zip(zip::ZipArchive::new(BufReader::new(File::open(&p).with_context(|| p.display().to_string())?))?))
+            }
+        }
+    }
+}
+
+/// `releases` (source trees) replace the legacy rows of their versions for the files they supply.
+pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], releases: &[Release], check_md5: bool) -> Result<Model> {
+    let mut rows = read_rows(files_csv)?;
     let logical: HashMap<u32, String> = BufReader::new(File::open(logical_csv)?)
         .lines()
         .collect::<std::io::Result<Vec<_>>>()?
@@ -171,6 +226,20 @@ pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std:
     // --- load all parts in parallel (md5 + central directory)
     eprintln!("reading {} rows (md5 check: {check_md5}) ...", rows.len());
     let mut parts: Vec<Part> = rows.par_iter().map(|r| load_part(dir, &r.name, &r.md5, check_md5)).collect();
+    for rel in releases {
+        let add = rel.rows(&logical)?;
+        let replaced: HashSet<u32> = add.iter().map(|(r, _)| r.file_id).collect();
+        let keep: Vec<bool> = rows.iter().map(|r| !(r.version == rel.version && replaced.contains(&r.file_id))).collect();
+        let mut k = keep.iter();
+        rows.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        parts.retain(|_| *k.next().unwrap());
+        eprintln!("release {} from {}: {} files", rel.version, rel.dir.display(), add.iter().map(|(_, p)| p.names.len()).sum::<usize>());
+        for (r, p) in add {
+            rows.push(r);
+            parts.push(p);
+        }
+    }
 
     // intern paths, classify
     let mut ids: HashMap<String, u32> = HashMap::new();
@@ -231,7 +300,7 @@ mod tests {
         zip_with(&d.join("p.3830.nx2"), &[("a.lua", b"retail a"), ("b.lua", b"faf b"), ("c.lua", b"retail b"), ("d.lua", b"faf d")]);
         zip_with(&d.join("p.3832.nx2"), &[("a.lua", b"faf a")]);
         std::fs::write(d.join("p_3832.nx2"), b"not a zip").unwrap();
-        let m = build(&d, &d.join("files.csv"), &d.join("logical.csv"), &[base], false).unwrap();
+        let m = build(&d, &d.join("files.csv"), &d.join("logical.csv"), &[base], &[], false).unwrap();
         let ri = m.rows.iter().position(|r| r.name == "p.3830.nx2").unwrap();
         let class: HashMap<&str, Class> = m.parts[ri].items.iter().map(|it| (m.id_names[it.path as usize].as_str(), it.class)).collect();
         assert!(class["a.lua"] == Class::Identical && class["b.lua"] == Class::Modified && class["c.lua"] == Class::Copy && class["d.lua"] == Class::New);

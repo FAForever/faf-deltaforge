@@ -1,5 +1,6 @@
-//! Client side: build the file tree of one FAF version from a repository and the player's own retail
-//! install. Never modifies the retail install; everything goes to the work directory ([`store`]).
+//! Client side: build the file tree of one FAF version of a channel from a repository and the player's
+//! own retail install. Never modifies the retail install; everything goes to the work directory
+//! ([`store`]).
 //!
 //! [`install`]: verify the signed index and the manifest, then for every overlay entry take it from the
 //! store or build it with the cheapest recipe ([`resolver`]), store it, hard-link the version's tree,
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::legacy::retail::{scan_entries, write_inventory, RetailIndex, RETAIL_EXE};
-use crate::repo::format::Node;
+use crate::repo::format::{check_channel, index_key, Node, MAX_CONTENT};
 use crate::repo::{sign, Repo};
 use crate::util::{mb, write_atomic};
 
@@ -27,14 +28,18 @@ use store::{Store, WorkLock};
 pub struct InstallOptions<'a> {
     pub retail_root: &'a Path,
     pub work: &'a Path,
-    pub version: u32,
+    /// channel to install from (`stable`, `develop`, ...)
+    pub channel: &'a str,
+    /// version to install; None = the channel's newest listed version
+    pub version: Option<u32>,
     /// content store limit in bytes, 0 = unlimited. Contents no kept tree references are evicted first;
     /// if that is not enough, the oldest trees (never the current one) are removed
     pub cache_limit: u64,
     /// rescan the retail install even if an index exists
     pub rescan: bool,
-    /// keep the trees of this many most recently installed versions (the current one always), 0 = no
-    /// count limit; a removed tree's files stay in the store unless evicted, so it is rebuilt cheaply
+    /// keep the trees of this many most recently installed versions per channel (the current one
+    /// always), 0 = no count limit; a removed tree's files stay in the store unless evicted, so it is
+    /// rebuilt cheaply
     pub keep_trees: usize,
     /// trusted root public key; None = `--insecure` (no signature checks)
     pub root_key: Option<&'a VerifyingKey>,
@@ -42,6 +47,9 @@ pub struct InstallOptions<'a> {
 
 #[derive(Debug)]
 pub struct InstallReport {
+    pub channel: String,
+    /// the installed version (resolved from the index if none was asked for)
+    pub version: u32,
     pub entries: usize,
     pub from_store: usize,
     pub copied: usize,
@@ -50,8 +58,8 @@ pub struct InstallReport {
     pub hops: usize,
     pub tree: PathBuf,
     pub evicted: (usize, u64),
-    /// versions whose trees were removed (incomplete, over the count, or for space)
-    pub trees_pruned: Vec<u32>,
+    /// trees that were removed (`channel/version`; incomplete, over the count, or for space)
+    pub trees_pruned: Vec<String>,
     /// store size after the clean-up
     pub store_bytes: u64,
     /// index sequence that was verified (None with --insecure)
@@ -63,9 +71,10 @@ pub struct InstallReport {
 
 pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     let t0 = std::time::Instant::now();
+    check_channel(o.channel)?;
     let _lock = WorkLock::acquire(o.work)?;
     let retail = load_retail_index(o.retail_root, o.work, o.rescan)?;
-    let (fetched, sequence) = fetch_manifest(repo, o)?;
+    let (fetched, sequence, version) = fetch_manifest(repo, o)?;
     let m = fetched.manifest;
     let store = Store::open(o.work)?;
 
@@ -85,9 +94,11 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         store.put(&e.hash, &out)
     })?;
 
-    let tree = trees::build(&m, &store, o.work, o.retail_root)?;
-    let c = trees::cleanup(o.work, &store, o.version, o.keep_trees, o.cache_limit)?;
+    let tree = trees::build(&m, o.channel, &store, o.work, o.retail_root)?;
+    let c = trees::cleanup(o.work, &store, o.channel, version, o.keep_trees, o.cache_limit)?;
     let r = InstallReport {
+        channel: o.channel.to_string(),
+        version,
         entries: m.entries.len(),
         from_store: from_store.into_inner(),
         copied: stats.copied.into_inner(),
@@ -103,8 +114,9 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         manifest_bytes: fetched.bytes,
     };
     println!(
-        "installed {} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {} ({} old trees pruned); store evicted {} files ({:.1} MB), now {:.1} MB",
-        o.version,
+        "installed {}/{} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {} ({} old trees pruned); store evicted {} files ({:.1} MB), now {:.1} MB",
+        o.channel,
+        version,
         t0.elapsed().as_secs_f64(),
         r.manifest_via,
         mb(r.manifest_bytes),
@@ -123,17 +135,30 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     Ok(r)
 }
 
-/// The manifest of the requested version, verified against the signed index (unless insecure).
-fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(manifest::Fetched, Option<u64>)> {
+/// The manifest of the requested (or newest) version, verified against the signed channel index
+/// (unless insecure). Returns it with the verified sequence and the version.
+fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(manifest::Fetched, Option<u64>, u32)> {
+    let newest = |vs: &mut dyn Iterator<Item = u32>| vs.max().ok_or_else(|| anyhow::anyhow!("channel '{}' lists no versions", o.channel));
     match o.root_key {
         Some(pk) => {
-            let idx = sign::verify_index(repo, pk, o.work)?;
-            eprintln!("signature ok: repo '{}', index sequence {}", idx.repo_id, idx.sequence);
-            Ok((manifest::fetch_signed(repo, &idx, o.work, o.version)?, Some(idx.sequence)))
+            let idx = sign::verify_index(repo, pk, o.work, o.channel)?;
+            eprintln!("signature ok: repo '{}', channel '{}', index sequence {}", idx.repo_id, idx.channel, idx.sequence);
+            let v = match o.version {
+                Some(v) => v,
+                None => newest(&mut idx.versions.keys().filter_map(|k| k.parse().ok()))?,
+            };
+            Ok((manifest::fetch_signed(repo, &idx, o.work, o.channel, v)?, Some(idx.sequence), v))
         }
         None => {
             eprintln!("WARNING: --insecure, the repository is not verified");
-            Ok((manifest::fetch_insecure(repo, o.version)?, None))
+            let v = match o.version {
+                Some(v) => v,
+                None => {
+                    let list: Vec<u32> = serde_json::from_slice(&repo.get(&index_key(o.channel), MAX_CONTENT)?).context("unsigned channel index")?;
+                    newest(&mut list.into_iter())?
+                }
+            };
+            Ok((manifest::fetch_insecure(repo, o.channel, v)?, None, v))
         }
     }
 }

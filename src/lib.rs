@@ -5,7 +5,8 @@
 //! ```text
 //!   legacy ── inputs: FAF history (CSV + zips + exe builds), retail inventories, mount rule
 //!     │
-//!     ├── publish ── server: versions -> manifests + blobs (+ compliance gate, signed index, push)
+//!     ├── publish ── server: versions -> channel manifests + blobs (+ compliance gate, signed index,
+//!     │              retention, push, gc)
 //!     │                 │ writes
 //!     │               repo ── format (manifest), sign (Ed25519 index), transport (dir/HTTP/S3)
 //!     │                 │ reads

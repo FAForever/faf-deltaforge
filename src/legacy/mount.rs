@@ -93,7 +93,7 @@ pub fn plan(model: &Model, dir: &Path, v: u32, retail_scds: &[String]) -> Result
         }
         let part = &model.parts[ri];
         // a mounted part that is missing or unreadable would silently vanish from the version
-        if !part.on_disk || !part.is_zip {
+        if !part.on_disk || !part.readable() {
             bail!("version {v}: mounted part {n} = {} is {}", model.rows[ri].name, if part.on_disk { "not a readable zip" } else { "missing" });
         }
         if !part.items.is_empty() {

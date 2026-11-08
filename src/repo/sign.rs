@@ -1,9 +1,10 @@
 //! Repository signing: Ed25519, two levels.
 //!
 //! - A **root key** (kept offline, its public key is built into / passed to the client) signs `keys.json`:
-//!   the list of release public keys that are currently allowed to sign, with an expiry and the repo id.
-//! - A **release key** signs `index.json`: repo id, sequence number, issue/expiry time, and the SHA-256 and
-//!   size of every published manifest.
+//!   the release public keys that are currently allowed to sign, each with the channels it may sign, an
+//!   expiry and the repo id.
+//! - A **release key** signs a channel's `index.json`: repo id, channel, sequence number, issue/expiry
+//!   time, and the SHA-256 and size of every manifest of the channel.
 //! - Manifests need no signature of their own (their hash is in the signed index), and blobs need none
 //!   (their hashes are in the manifests).
 //!
@@ -11,8 +12,9 @@
 //! (a string, so no canonicalisation is needed), `sig` the hex Ed25519 signature over its bytes, `key` the
 //! hex public key of the signer (release key; absent for keys.json, which is signed by the root).
 //!
-//! The client refuses: bad signatures, unknown release keys, expired files, a different repo id, a lower
-//! sequence number than it has seen before (rollback) and manifests whose hash differs from the index.
+//! The client refuses: bad signatures, unknown release keys, keys not delegated for the channel, expired
+//! files, a different repo id or channel, a lower sequence number than it has seen before for the channel
+//! (rollback) and manifests whose hash differs from the index.
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -20,8 +22,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::format::{check_channel, index_key};
 use super::Repo;
 use crate::util::hex;
+
+/// Format of keys.json and of channel indexes this code writes and reads.
+pub const FORMAT: u32 = 2;
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
@@ -53,8 +59,29 @@ pub struct KeysPayload {
     pub repo_id: String,
     pub issued: u64,
     pub expires: u64,
-    /// hex public keys of the release keys allowed to sign index.json
-    pub keys: Vec<String>,
+    /// the release keys allowed to sign channel indexes
+    pub keys: Vec<KeyEntry>,
+}
+
+/// A delegated release key and the channels it may sign (`*` = all).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KeyEntry {
+    /// hex public key
+    pub key: String,
+    pub channels: Vec<String>,
+}
+
+impl KeyEntry {
+    pub fn allows(&self, channel: &str) -> bool {
+        self.channels.iter().any(|c| c == "*" || c == channel)
+    }
+}
+
+impl KeysPayload {
+    /// Whether `key` (hex) may sign `channel`.
+    pub fn allows(&self, key: &str, channel: &str) -> bool {
+        self.keys.iter().any(|k| k.key == key && k.allows(channel))
+    }
 }
 
 /// Most keys.json / index.json may be (the index of the full history is ~100 KB).
@@ -99,6 +126,7 @@ pub struct DeltaRef {
 pub struct IndexPayload {
     pub format: u32,
     pub repo_id: String,
+    pub channel: String,
     pub sequence: u64,
     pub issued: u64,
     pub expires: u64,
@@ -157,24 +185,47 @@ fn check(env: &Envelope, pk: &VerifyingKey) -> Result<()> {
     pk.verify_strict(env.payload.as_bytes(), &Signature::from_bytes(&sig)).map_err(|_| anyhow!("signature does not verify"))
 }
 
-/// Root key signs the list of allowed release keys.
-pub fn delegate(root_key: &Path, release_pubs: &[String], repo_id: &str, valid_days: u64, out: &Path) -> Result<()> {
+/// A release key spec `<public key or file>[=<channel>,<channel>...]`; without channels the key may sign
+/// all channels.
+pub fn parse_release_spec(spec: &str) -> Result<KeyEntry> {
+    let (k, chans) = match spec.rsplit_once('=') {
+        Some((k, c)) => (k, c.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect::<Vec<_>>()),
+        None => (spec, vec!["*".to_string()]),
+    };
+    if chans.is_empty() {
+        bail!("release key {k}: empty channel list");
+    }
+    for c in chans.iter().filter(|c| *c != "*") {
+        check_channel(c)?;
+    }
+    Ok(KeyEntry { key: hex(load_public_key(k)?.as_bytes()), channels: chans })
+}
+
+/// Root key signs the list of allowed release keys (specs: see [`parse_release_spec`]).
+pub fn delegate(root_key: &Path, release_specs: &[String], repo_id: &str, valid_days: u64, out: &Path) -> Result<()> {
     let root = load_signing_key(root_key)?;
-    let keys: Vec<String> = release_pubs.iter().map(|p| load_public_key(p).map(|k| hex(k.as_bytes()))).collect::<Result<_>>()?;
+    let keys: Vec<KeyEntry> = release_specs.iter().map(|p| parse_release_spec(p)).collect::<Result<_>>()?;
     let t = now();
-    let payload = serde_json::to_string(&KeysPayload { format: 1, repo_id: repo_id.into(), issued: t, expires: t + valid_days * 86400, keys })?;
+    let payload = serde_json::to_string(&KeysPayload { format: FORMAT, repo_id: repo_id.into(), issued: t, expires: t + valid_days * 86400, keys: keys.clone() })?;
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
     std::fs::write(out, serde_json::to_vec_pretty(&sign(payload, &root, false))?)?;
-    println!("wrote {} ({} release keys, valid {valid_days} days, repo id {repo_id})", out.display(), release_pubs.len());
+    println!("wrote {} (valid {valid_days} days, repo id {repo_id})", out.display());
+    for k in &keys {
+        println!("  release key {} may sign: {}", k.key, k.channels.join(", "));
+    }
     Ok(())
 }
 
-/// Hash and size of every `manifests/<version>.json` in a local repository directory.
-pub fn manifest_entries(repo_dir: &Path) -> Result<BTreeMap<String, IndexEntry>> {
+/// Hash and size of every manifest of `channel` in a local repository directory.
+pub fn manifest_entries(repo_dir: &Path, channel: &str) -> Result<BTreeMap<String, IndexEntry>> {
     let mut out = BTreeMap::new();
-    for f in std::fs::read_dir(repo_dir.join("manifests"))? {
+    let dir = repo_dir.join(super::format::channel_dir(channel)).join("manifests");
+    if !dir.exists() {
+        return Ok(out);
+    }
+    for f in std::fs::read_dir(dir)? {
         let p = f?.path();
         let Some(v) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u32>().ok()) else {
             continue;
@@ -186,8 +237,8 @@ pub fn manifest_entries(repo_dir: &Path) -> Result<BTreeMap<String, IndexEntry>>
 }
 
 /// Publisher-side sanity check: the release key must be listed in the repository's keys.json under the
-/// same repo id, otherwise every client would reject the index we are about to sign.
-pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str) -> Result<()> {
+/// same repo id and for the channel, otherwise every client would reject the index we are about to sign.
+pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str, channel: &str) -> Result<()> {
     let kp = repo_dir.join("keys.json");
     let Ok(b) = std::fs::read(&kp) else {
         eprintln!("warning: {} missing; clients will reject the index until the root key delegates this release key (`delegate`)", kp.display());
@@ -198,9 +249,15 @@ pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str) -> Resu
     if keys.repo_id != repo_id {
         bail!("{} is for repo id '{}', not '{repo_id}' (--repo-id)", kp.display(), keys.repo_id);
     }
+    if keys.format != FORMAT {
+        bail!("{} has format {}, this publisher writes {FORMAT}; run `delegate` again", kp.display(), keys.format);
+    }
     let me = hex(sk.verifying_key().as_bytes());
-    if !keys.keys.contains(&me) {
+    if !keys.keys.iter().any(|k| k.key == me) {
         bail!("release key {me} is not delegated in {}; run `delegate` with the root key first", kp.display());
+    }
+    if !keys.allows(&me, channel) {
+        bail!("release key {me} is not delegated for channel '{channel}' in {}", kp.display());
     }
     if keys.expires < now() {
         eprintln!("warning: {} has expired; clients will reject the repository until the root key re-delegates", kp.display());
@@ -208,16 +265,18 @@ pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str) -> Resu
     Ok(())
 }
 
-/// The payload of the repository's current signed index, if there is one (unverified: publisher side).
-pub fn read_index(repo_dir: &Path) -> Option<IndexPayload> {
-    let env: Envelope = serde_json::from_slice(&std::fs::read(repo_dir.join("index.json")).ok()?).ok()?;
+/// The payload of a channel's current signed index, if there is one (unverified: publisher side).
+pub fn read_index(repo_dir: &Path, channel: &str) -> Option<IndexPayload> {
+    let env: Envelope = serde_json::from_slice(&std::fs::read(repo_dir.join(index_key(channel))).ok()?).ok()?;
     serde_json::from_str(&env.payload).ok()
 }
 
-/// Sign an index over `versions`. The sequence is strictly greater than the previous index's (clients
-/// reject lower ones as rollback), even if two publishes happen in the same second or the clock moved back.
-pub fn make_index(repo_dir: &Path, sk: &SigningKey, repo_id: &str, valid_days: u64, versions: BTreeMap<String, IndexEntry>) -> Result<IndexPayload> {
-    let ip = repo_dir.join("index.json");
+/// Sign a channel index over `versions`. The sequence is strictly greater than the previous index's
+/// (clients reject lower ones as rollback), even if two publishes happen in the same second or the clock
+/// moved back.
+pub fn make_index(repo_dir: &Path, channel: &str, sk: &SigningKey, repo_id: &str, valid_days: u64, versions: BTreeMap<String, IndexEntry>) -> Result<IndexPayload> {
+    let ip = repo_dir.join(index_key(channel));
+    std::fs::create_dir_all(ip.parent().expect("channel dir"))?;
     let t = now();
     let mut sequence = t;
     if let Ok(b) = std::fs::read(&ip) {
@@ -230,36 +289,43 @@ pub fn make_index(repo_dir: &Path, sk: &SigningKey, repo_id: &str, valid_days: u
             sequence = sequence.max(old.sequence + 1);
         }
     }
-    let p = IndexPayload { format: 1, repo_id: repo_id.into(), sequence, issued: t, expires: t + valid_days * 86400, versions };
-    let data = serde_json::to_vec(&sign(serde_json::to_string(&p)?, sk, true))?;
-    let tmp = repo_dir.join(".index.json.tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, &ip)?;
+    let p = IndexPayload { format: FORMAT, repo_id: repo_id.into(), channel: channel.into(), sequence, issued: t, expires: t + valid_days * 86400, versions };
+    crate::util::write_atomic(&ip, &serde_json::to_vec(&sign(serde_json::to_string(&p)?, sk, true))?)?;
     Ok(p)
 }
 
-/// Client side: verify keys.json (root) and index.json (release key), enforce expiry, repo id and
-/// sequence (rollback) and remember the highest sequence in `<work>/trust.json`.
-pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path) -> Result<IndexPayload> {
+/// Client side: verify keys.json (root) and the channel's index.json (a release key delegated for the
+/// channel), enforce expiry, repo id, channel and sequence (rollback) and remember the highest sequence
+/// per repo id and channel in `<work>/trust.json`.
+pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path, channel: &str) -> Result<IndexPayload> {
+    check_channel(channel)?;
     let t = now();
     let kenv: Envelope = serde_json::from_slice(&repo.get("keys.json", MAX_META).context("keys.json (signed key list) missing; is the repository signed?")?).context("keys.json")?;
     check(&kenv, root).context("keys.json: not signed by the trusted root key")?;
     let keys: KeysPayload = serde_json::from_str(&kenv.payload)?;
-    if keys.format != 1 {
+    if keys.format != FORMAT {
         bail!("keys.json format {} is not supported by this client", keys.format);
     }
     if keys.expires < t {
         bail!("keys.json expired {} s ago (re-delegate with the root key)", t - keys.expires);
     }
-    let ienv: Envelope = serde_json::from_slice(&repo.get("index.json", MAX_META)?).context("index.json (not a signed envelope?)")?;
-    let signer = ienv.key.as_deref().ok_or_else(|| anyhow!("index.json has no signer key"))?;
-    if !keys.keys.iter().any(|k| k == signer) {
-        bail!("index.json is signed by {signer}, which the root key has not delegated");
+    let ik = index_key(channel);
+    let ib = repo.get(&ik, MAX_META).map_err(|e| if e.is::<super::transport::NotFound>() { anyhow!("channel '{channel}' does not exist in {} ({e})", repo.describe()) } else { e })?;
+    let ienv: Envelope = serde_json::from_slice(&ib).with_context(|| format!("{ik} (not a signed envelope?)"))?;
+    let signer = ienv.key.as_deref().ok_or_else(|| anyhow!("{ik} has no signer key"))?;
+    if !keys.keys.iter().any(|k| k.key == signer) {
+        bail!("{ik} is signed by {signer}, which the root key has not delegated");
     }
-    check(&ienv, &load_public_key(signer)?).context("index.json")?;
+    if !keys.allows(signer, channel) {
+        bail!("{ik} is signed by {signer}, which the root key has not delegated for channel '{channel}'");
+    }
+    check(&ienv, &load_public_key(signer)?).with_context(|| ik.clone())?;
     let idx: IndexPayload = serde_json::from_str(&ienv.payload)?;
-    if idx.format != 1 {
-        bail!("index.json format {} is not supported by this client", idx.format);
+    if idx.format != FORMAT {
+        bail!("index format {} is not supported by this client", idx.format);
+    }
+    if idx.channel != channel {
+        bail!("{ik} is the index of channel '{}', not '{channel}'", idx.channel);
     }
     for (v, e) in &idx.versions {
         let blobs = e.packed.iter().map(|p| &p.blob).chain(e.delta.iter().map(|d| &d.blob));
@@ -273,25 +339,26 @@ pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path) -> Result<Ind
     if idx.expires < t {
         bail!("index.json expired {} s ago (the publisher must re-sign it)", t - idx.expires);
     }
-    // highest sequence seen, per repo id (one work dir may be used with several repositories)
+    // highest sequence seen, per repo id and channel (one work dir may be used with several)
     let tp = work.join("trust.json");
     let mut trust: BTreeMap<String, u64> = match std::fs::read(&tp) {
         Ok(b) => {
             let v: serde_json::Value = serde_json::from_slice(&b).context("trust.json is corrupt; refusing to continue (delete it only if you trust the repository)")?;
             match (v.get("repos"), v["sequence"].as_u64(), v["repo_id"].as_str()) {
                 (Some(r), _, _) => serde_json::from_value(r.clone()).context("trust.json")?,
-                (None, Some(seq), Some(id)) => BTreeMap::from([(id.to_string(), seq)]), // earlier format
+                (None, Some(_), Some(_)) => BTreeMap::new(), // earlier format, before channels
                 _ => bail!("trust.json is corrupt; refusing to continue (delete it only if you trust the repository)"),
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e).context("trust.json"),
     };
-    let seen = trust.get(&idx.repo_id).copied().unwrap_or(0);
+    let tkey = format!("{}/{channel}", idx.repo_id);
+    let seen = trust.get(&tkey).copied().unwrap_or(0);
     if idx.sequence < seen {
-        bail!("rollback: index sequence {} is older than the {} this client has already seen", idx.sequence, seen);
+        bail!("rollback: index sequence {} of channel '{channel}' is older than the {} this client has already seen", idx.sequence, seen);
     }
-    trust.insert(idx.repo_id.clone(), idx.sequence);
+    trust.insert(tkey, idx.sequence);
     std::fs::create_dir_all(work)?;
     let tmp = work.join(".trust.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&serde_json::json!({ "repos": trust }))?)?;
@@ -321,21 +388,24 @@ mod tests {
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("deltaforge-nx-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("manifests")).unwrap();
+        std::fs::create_dir_all(d.join("channels/stable/manifests")).unwrap();
         d
     }
 
     #[test]
     fn index_sequence_is_strictly_increasing_and_lists_all_manifests() {
         let d = scratch("seq");
-        std::fs::write(d.join("manifests/3830.json"), b"{}").unwrap();
-        std::fs::write(d.join("manifests/.3840.json.1.2.tmp"), b"junk").unwrap();
-        let a = make_index(&d, &key(1), "faf", 1, manifest_entries(&d).unwrap()).unwrap();
-        std::fs::write(d.join("manifests/3840.json"), b"{}").unwrap();
-        let b = make_index(&d, &key(1), "faf", 1, manifest_entries(&d).unwrap()).unwrap();
+        let m = d.join("channels/stable/manifests");
+        std::fs::write(m.join("3830.json"), b"{}").unwrap();
+        std::fs::write(m.join(".3840.json.1.2.tmp"), b"junk").unwrap();
+        let a = make_index(&d, "stable", &key(1), "faf", 1, manifest_entries(&d, "stable").unwrap()).unwrap();
+        std::fs::write(m.join("3840.json"), b"{}").unwrap();
+        let b = make_index(&d, "stable", &key(1), "faf", 1, manifest_entries(&d, "stable").unwrap()).unwrap();
         assert!(b.sequence > a.sequence, "same-second publishes must still increase the sequence");
         assert_eq!(b.versions.keys().collect::<Vec<_>>(), ["3830", "3840"]);
-        assert!(make_index(&d, &key(1), "other", 1, BTreeMap::new()).is_err(), "repo id mismatch");
+        assert_eq!(b.channel, "stable");
+        assert!(make_index(&d, "stable", &key(1), "other", 1, BTreeMap::new()).is_err(), "repo id mismatch");
+        assert!(manifest_entries(&d, "develop").unwrap().is_empty(), "a channel without manifests");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -343,12 +413,27 @@ mod tests {
     fn delegation_check() {
         let d = scratch("deleg");
         let root = key(1);
-        let keys = KeysPayload { format: 1, repo_id: "faf".into(), issued: 0, expires: now() + 100, keys: vec![hex(key(2).verifying_key().as_bytes())] };
+        let entry = |n: u8, chans: &[&str]| KeyEntry { key: hex(key(n).verifying_key().as_bytes()), channels: chans.iter().map(|c| c.to_string()).collect() };
+        let keys = KeysPayload { format: FORMAT, repo_id: "faf".into(), issued: 0, expires: now() + 100, keys: vec![entry(2, &["*"]), entry(4, &["develop"])] };
         std::fs::write(d.join("keys.json"), serde_json::to_vec(&sign(serde_json::to_string(&keys).unwrap(), &root, false)).unwrap()).unwrap();
-        assert!(check_delegation(&d, &key(2), "faf").is_ok());
-        assert!(check_delegation(&d, &key(3), "faf").is_err(), "undelegated key");
-        assert!(check_delegation(&d, &key(2), "other").is_err(), "repo id");
+        assert!(check_delegation(&d, &key(2), "faf", "stable").is_ok());
+        assert!(check_delegation(&d, &key(3), "faf", "stable").is_err(), "undelegated key");
+        assert!(check_delegation(&d, &key(2), "other", "stable").is_err(), "repo id");
+        assert!(check_delegation(&d, &key(4), "faf", "develop").is_ok());
+        let e = check_delegation(&d, &key(4), "faf", "stable").unwrap_err().to_string();
+        assert!(e.contains("not delegated for channel 'stable'"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn release_specs() {
+        let pk = hex(key(5).verifying_key().as_bytes());
+        assert_eq!(parse_release_spec(&pk).unwrap().channels, ["*"]);
+        let e = parse_release_spec(&format!("{pk}=develop,beta")).unwrap();
+        assert_eq!((e.key.as_str(), e.channels.clone()), (pk.as_str(), vec!["develop".to_string(), "beta".to_string()]));
+        assert!(e.allows("beta") && !e.allows("stable"));
+        assert!(parse_release_spec(&format!("{pk}=")).is_err());
+        assert!(parse_release_spec(&format!("{pk}=../x")).is_err());
     }
 
     #[test]
