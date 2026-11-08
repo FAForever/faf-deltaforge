@@ -4,7 +4,7 @@
 //! [`install`]: verify the signed index and the manifest, then for every overlay entry take it from the
 //! store or build it with the cheapest recipe ([`resolver`]), store it, hard-link the version's tree,
 //! write `mounts.json`, and evict old store contents above the cache limit.
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -16,6 +16,7 @@ use crate::repo::format::{Manifest, Node, MOUNTS_FILE};
 use crate::repo::{sign, Repo};
 use crate::util::{hash_hex, mb, write_atomic};
 
+pub mod manifest;
 pub mod resolver;
 pub mod store;
 
@@ -46,13 +47,17 @@ pub struct InstallReport {
     pub evicted: (usize, u64),
     /// index sequence that was verified (None with --insecure)
     pub sequence: Option<u64>,
+    /// how the manifest was obtained and how many bytes that took
+    pub manifest_via: manifest::Via,
+    pub manifest_bytes: u64,
 }
 
 pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     let t0 = std::time::Instant::now();
     let _lock = WorkLock::acquire(o.work)?;
     let retail = load_retail_index(o.retail_root, o.work, o.rescan)?;
-    let (m, sequence) = fetch_manifest(repo, o)?;
+    let (fetched, sequence) = fetch_manifest(repo, o)?;
+    let m = fetched.manifest;
     let store = Store::open(o.work)?;
 
     // same content at several paths is built once
@@ -84,11 +89,15 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         tree,
         evicted,
         sequence,
+        manifest_via: fetched.via,
+        manifest_bytes: fetched.bytes,
     };
     println!(
-        "installed {} in {:.1}s: {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {}; store evicted {} files ({:.1} MB)",
+        "installed {} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {}; store evicted {} files ({:.1} MB)",
         o.version,
         t0.elapsed().as_secs_f64(),
+        r.manifest_via,
+        mb(r.manifest_bytes),
         r.entries,
         r.from_store,
         r.copied,
@@ -102,32 +111,19 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     Ok(r)
 }
 
-/// The manifest of the requested version, checked against the signed index (unless insecure) and
-/// validated. Returns it with the verified index sequence.
-fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(Manifest, Option<u64>)> {
-    let v = o.version;
-    let bytes = repo.get(&format!("manifests/{v}.json")).with_context(|| format!("version {v} is not published in {}", repo.describe()))?;
-    let sequence = match o.root_key {
+/// The manifest of the requested version, verified against the signed index (unless insecure).
+fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(manifest::Fetched, Option<u64>)> {
+    match o.root_key {
         Some(pk) => {
             let idx = sign::verify_index(repo, pk, o.work)?;
-            let e = idx.versions.get(&v.to_string()).ok_or_else(|| anyhow!("version {v} is not listed in the signed index"))?;
-            if sign::sha_hex(&bytes) != e.sha256 || bytes.len() as u64 != e.size {
-                bail!("manifest {v}.json does not match the signed index (tampered or stale)");
-            }
             eprintln!("signature ok: repo '{}', index sequence {}", idx.repo_id, idx.sequence);
-            Some(idx.sequence)
+            Ok((manifest::fetch_signed(repo, &idx, o.work, o.version)?, Some(idx.sequence)))
         }
         None => {
             eprintln!("WARNING: --insecure, the repository is not verified");
-            None
+            Ok((manifest::fetch_insecure(repo, o.version)?, None))
         }
-    };
-    let m: Manifest = serde_json::from_slice(&bytes).with_context(|| format!("manifest {v}.json"))?;
-    if m.version != v {
-        bail!("manifest says version {} but {v} was requested", m.version);
     }
-    m.validate().with_context(|| format!("manifest {v}.json rejected"))?;
-    Ok((m, sequence))
 }
 
 /// `trees/<version>/`: hard links into the store (copies where links fail) and `mounts.json`.

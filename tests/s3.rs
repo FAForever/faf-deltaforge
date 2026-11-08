@@ -36,7 +36,7 @@ fn push_and_install_through_signed_s3() {
     // a wrong secret is rejected by the server (push starts with HEAD, whose 403 has no body; a GET shows why)
     let wrong = bucket(&endpoint, creds("wrong", None));
     assert!(format!("{:#}", push(&w.repo, &wrong).unwrap_err()).contains("HTTP 403"));
-    let e = format!("{:#}", wrong.get("index.json").unwrap_err());
+    let e = format!("{:#}", wrong.get("index.json", 1 << 20).unwrap_err());
     assert!(e.contains("SignatureDoesNotMatch"), "{e}");
     assert!(s3.objects.lock().unwrap().is_empty());
 
@@ -81,6 +81,6 @@ fn missing_objects_are_reported_not_retried() {
     assert!(!repo.exists("blobs/none").unwrap());
     let t = std::time::Instant::now();
     let e = format!("{:#}", install(&w, &repo, &w.work("x"), 100).unwrap_err());
-    assert!(e.contains("not published"), "{e}");
+    assert!(e.contains("not found"), "{e}");
     assert!(t.elapsed().as_secs() < 2, "a 404 must fail fast, not go through the retry backoff");
 }

@@ -23,6 +23,24 @@ impl std::fmt::Display for NotFound {
 
 impl std::error::Error for NotFound {}
 
+/// An object larger than the caller allows (e.g. more than the signed manifest says). Never retried.
+#[derive(Debug)]
+pub struct TooLarge {
+    pub key: String,
+    pub max: u64,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is larger than the {} bytes expected", self.key, self.max)
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+/// Most an error response body may be (it only goes into the message).
+const MAX_ERROR_BODY: u64 = 64 << 10;
+
 #[derive(Clone)]
 pub struct S3 {
     endpoint: String, // scheme://host[:port], no trailing slash
@@ -116,20 +134,33 @@ impl Repo {
         }
     }
 
-    /// Fetch one object. A missing object is an error whose message contains "not found".
-    pub fn get(&self, key: &str) -> Result<Vec<u8>> {
+    /// Fetch one object of at most `max` bytes. Errors: [`NotFound`], [`TooLarge`] (both typed, so
+    /// callers can tell them apart), or transport errors after retries.
+    pub fn get(&self, key: &str, max: u64) -> Result<Vec<u8>> {
         match self {
-            Repo::Local(p) => std::fs::read(p.join(key)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { NotFound(key.to_string()).into() } else { e.into() }),
-            Repo::Http { base } => http("GET", &format!("{base}/{key}"), &[], None).map(|r| r.1),
-            Repo::S3(s) => s.request("GET", key, None).map(|r| r.1),
+            Repo::Local(p) => {
+                let f = p.join(key);
+                let md = std::fs::metadata(&f).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { NotFound(key.to_string()).into() } else { anyhow::Error::from(e) })?;
+                if md.len() > max {
+                    return Err(TooLarge { key: key.into(), max }.into());
+                }
+                let mut b = Vec::with_capacity(md.len() as usize);
+                std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(&f)?, max + 1), &mut b)?;
+                if b.len() as u64 > max {
+                    return Err(TooLarge { key: key.into(), max }.into());
+                }
+                Ok(b)
+            }
+            Repo::Http { base } => http("GET", &format!("{base}/{key}"), &[], None, max).map(|r| r.1),
+            Repo::S3(s) => s.request("GET", key, None, max).map(|r| r.1),
         }
     }
 
     pub fn exists(&self, key: &str) -> Result<bool> {
         let r = match self {
             Repo::Local(p) => return Ok(p.join(key).exists()),
-            Repo::Http { base } => http("HEAD", &format!("{base}/{key}"), &[], None),
-            Repo::S3(s) => s.request("HEAD", key, None),
+            Repo::Http { base } => http("HEAD", &format!("{base}/{key}"), &[], None, 0),
+            Repo::S3(s) => s.request("HEAD", key, None, 0),
         };
         match r {
             Ok(_) => Ok(true),
@@ -149,7 +180,7 @@ impl Repo {
                 Ok(())
             }
             Repo::Http { .. } => bail!("uploading to a plain http repository is not supported (use s3:// or a directory)"),
-            Repo::S3(s) => s.request("PUT", key, Some(data)).map(|_| ()),
+            Repo::S3(s) => s.request("PUT", key, Some(data), MAX_ERROR_BODY).map(|_| ()),
         }
     }
 }
@@ -164,8 +195,9 @@ fn new_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).timeout_connect(Some(Duration::from_secs(15))).timeout_global(Some(Duration::from_secs(600))).build())
 }
 
-/// One request with retries on network errors and 5xx/429. Returns (status, body).
-fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+/// One request with retries on network errors and 5xx/429. Returns (status, body). A successful response
+/// body over `max` bytes fails with [`TooLarge`] without being read further.
+fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>, max: u64) -> Result<(u16, Vec<u8>)> {
     let ag = agent();
     let mut last = anyhow!("no attempt");
     for attempt in 0..5u32 {
@@ -180,14 +212,30 @@ fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8
                 m => bail!("method {m}"),
             };
             let st = resp.status().as_u16();
-            let data = if method == "HEAD" { vec![] } else { resp.body_mut().with_config().limit(u64::MAX).read_to_vec()? };
-            Ok((st, data))
+            if method == "HEAD" {
+                return Ok((st, vec![]));
+            }
+            let limit = if (200..300).contains(&st) { max } else { MAX_ERROR_BODY };
+            let too_large = || anyhow::Error::from(TooLarge { key: url.to_string(), max: limit });
+            let announced = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+            if announced.is_some_and(|n| n > limit) && (200..300).contains(&st) {
+                return Err(too_large());
+            }
+            // ureq fails a body that *reaches* its limit, so allow one byte more and check ourselves
+            match resp.body_mut().with_config().limit(limit.saturating_add(1)).read_to_vec() {
+                Ok(d) if d.len() as u64 > limit && (200..300).contains(&st) => Err(too_large()),
+                Ok(d) => Ok((st, d)),
+                Err(ureq::Error::BodyExceedsLimit(_)) if (200..300).contains(&st) => Err(too_large()),
+                Err(ureq::Error::BodyExceedsLimit(_)) => Ok((st, b"(error body too large)".to_vec())),
+                Err(e) => Err(e.into()),
+            }
         })();
         match res {
             Ok((st, d)) if (200..300).contains(&st) => return Ok((st, d)),
             Ok((404, _)) if method != "PUT" => return Err(NotFound(url.to_string()).into()),
             Ok((st, d)) if st == 429 || st >= 500 => last = anyhow!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(200)])),
             Ok((st, d)) => bail!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(300)])),
+            Err(e) if e.is::<TooLarge>() => return Err(e),
             Err(e) => last = anyhow!("{method} {url}: {e}"),
         }
     }
@@ -202,14 +250,14 @@ fn apply<B>(mut r: ureq::RequestBuilder<B>, headers: &[(String, String)]) -> ure
 }
 
 impl S3 {
-    fn request(&self, method: &str, key: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+    fn request(&self, method: &str, key: &str, body: Option<&[u8]>, max: u64) -> Result<(u16, Vec<u8>)> {
         let path = if self.prefix.is_empty() { format!("/{}/{}", self.bucket, key) } else { format!("/{}/{}/{}", self.bucket, self.prefix, key) };
         let url = format!("{}{}", self.endpoint, encode_path(&path));
         let headers = match &self.creds {
             None => vec![],
             Some(c) => sign(method, &self.host, &encode_path(&path), &self.region, &c.access_key, &c.secret_key, c.session_token.as_deref(), body.unwrap_or(&[]), &amz_now()),
         };
-        http(method, &url, &headers, body)
+        http(method, &url, &headers, body, max)
     }
 }
 

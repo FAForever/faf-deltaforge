@@ -15,7 +15,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ use crate::repo::sign;
 use crate::util::{content_hash, hash_hex, mb, read_zip_idx, write_atomic};
 
 pub mod gate;
+mod index;
 pub mod push;
 
 pub use gate::GateConfig;
@@ -201,7 +202,7 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
         println!("version {v}: {} entries, mounted retail {}", m.entries.len(), m.mounted_retail.len());
         written.push(*v);
     }
-    let listed = write_index(repo, signer.as_ref(), &cfg.sign)?;
+    let listed = index::write_index(repo, &ctx.blobs, signer.as_ref(), &cfg.sign)?;
     let new_blob_bytes = ctx.blobs.new_bytes.load(Relaxed);
     println!("repository {}: {} versions written ({listed} listed), {:.1} MB of new blobs", repo.display(), written.len(), mb(new_blob_bytes));
     Ok(PublishReport { written, listed, new_blob_bytes, recipes_dropped, uncovered })
@@ -471,23 +472,4 @@ fn exe_chain(ents: &Entries, table: &RecipeTable, retail: &[RetailIndex], exe_si
         }
     }
     Ok(aux)
-}
-
-/// Stage 6: the index lists every manifest in the repository (earlier runs included). Returns how many.
-fn write_index(repo: &Path, signer: Option<&SigningKey>, sc: &SignConfig) -> Result<usize> {
-    let listed: BTreeMap<String, sign::IndexEntry> = sign::manifest_entries(repo)?;
-    let n = listed.len();
-    match signer {
-        Some(sk) => {
-            let p = sign::make_index(repo, sk, &sc.repo_id, sc.valid_days, listed)?;
-            println!("signed index.json: repo '{}', sequence {}, {} versions, valid {} days", p.repo_id, p.sequence, p.versions.len(), sc.valid_days);
-        }
-        None => {
-            let mut vs: Vec<u32> = listed.keys().filter_map(|k| k.parse().ok()).collect();
-            vs.sort();
-            write_atomic(&repo.join("index.json"), &serde_json::to_vec(&vs)?)?;
-            println!("index.json is UNSIGNED (no --sign-key); clients need --insecure");
-        }
-    }
-    Ok(n)
 }

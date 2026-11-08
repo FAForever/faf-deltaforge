@@ -416,6 +416,22 @@ localhost, update 3830 -> 3840: 16.6 MB, 1.6 s; both editions verify byte-identi
 against real AWS. Manifests (including the mount list) are covered by the signed index (hash and
 size per version).
 
+Manifest transfer (`src/publish/index.rs`, `src/client/manifest.rs`): a manifest is 3.6-4.0 MB of JSON
+(10.6-10.8k entries), which dominated small updates (3838 -> 3840 needed 0.01 MB of content but the
+whole manifest). The signed index now also lists, per version, the manifest as a zstd-19 blob
+(`packed`, 0.9-1.0 MB) and as a zstd patch against the previous published version's manifest
+(`delta`: 3838 -> 3840 12 KB, 3830 -> 3838 0.14 MB). The client keeps its last 8 verified manifests
+and walks the delta chain from the newest one it holds; each step is verified against the signed
+hash, a held manifest that no longer matches is ignored. Real data (Steam and GOG): update
+3838 -> 3840 downloads 0.01 MB of manifest + 0.01 MB of content (was 4.0 + 0.01 MB); fresh installs
+0.9-1.0 MB of manifest (was 3.7-4.0 MB). Publish reuses packed/delta blobs of unchanged manifests.
+Downgrades (replays of older versions) use the packed manifest; there are no reverse deltas.
+
+Download caps: every fetch states the most it accepts (blob: the recipe's signed `blob_size`;
+packed/delta/plain manifest: the signed size; keys.json / index.json: 16 MiB). Larger responses fail
+at once with a typed error, by Content-Length or while reading, and are not retried, so a hostile
+mirror cannot make the client buffer arbitrary amounts before the hash check.
+
 Review (2026-11-08), fixes in the prototype:
 - **Version 3832 was wrong in every earlier repository.** `updates_faf_files.csv` has two rows for
   fileId 18 / 3832: `projectiles_3832.nx2` (row 2657, not a zip) and `projectiles.3832.nx2`

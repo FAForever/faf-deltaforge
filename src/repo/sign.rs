@@ -57,9 +57,41 @@ pub struct KeysPayload {
     pub keys: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+/// Most keys.json / index.json may be (the index of the full history is ~100 KB).
+pub const MAX_META: u64 = 16 << 20;
+
+/// One published version in the signed index: the plain manifest (`manifests/<v>.json`) and cheaper
+/// ways to get the same bytes. Clients check every result against `sha256` and `size`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct IndexEntry {
+    /// SHA-256 (hex) and size of the plain manifest
     pub sha256: String,
+    pub size: u64,
+    /// the manifest as a zstd frame, stored as a blob
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed: Option<BlobRef>,
+    /// the manifest as a zstd patch against the manifest of version `from` (the previous one), as a blob
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<DeltaRef>,
+}
+
+impl IndexEntry {
+    pub fn plain(sha256: String, size: u64) -> IndexEntry {
+        IndexEntry { sha256, size, packed: None, delta: None }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BlobRef {
+    /// content hash (`sha256:<hex>`) of the blob in `blobs/`
+    pub blob: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DeltaRef {
+    pub from: String,
+    pub blob: String,
     pub size: u64,
 }
 
@@ -148,7 +180,7 @@ pub fn manifest_entries(repo_dir: &Path) -> Result<BTreeMap<String, IndexEntry>>
             continue;
         };
         let b = std::fs::read(&p)?;
-        out.insert(v.to_string(), IndexEntry { sha256: sha_hex(&b), size: b.len() as u64 });
+        out.insert(v.to_string(), IndexEntry::plain(sha_hex(&b), b.len() as u64));
     }
     Ok(out)
 }
@@ -174,6 +206,12 @@ pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str) -> Resu
         eprintln!("warning: {} has expired; clients will reject the repository until the root key re-delegates", kp.display());
     }
     Ok(())
+}
+
+/// The payload of the repository's current signed index, if there is one (unverified: publisher side).
+pub fn read_index(repo_dir: &Path) -> Option<IndexPayload> {
+    let env: Envelope = serde_json::from_slice(&std::fs::read(repo_dir.join("index.json")).ok()?).ok()?;
+    serde_json::from_str(&env.payload).ok()
 }
 
 /// Sign an index over `versions`. The sequence is strictly greater than the previous index's (clients
@@ -204,7 +242,7 @@ pub fn make_index(repo_dir: &Path, sk: &SigningKey, repo_id: &str, valid_days: u
 /// sequence (rollback) and remember the highest sequence in `<work>/trust.json`.
 pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path) -> Result<IndexPayload> {
     let t = now();
-    let kenv: Envelope = serde_json::from_slice(&repo.get("keys.json").context("keys.json (signed key list) missing; is the repository signed?")?).context("keys.json")?;
+    let kenv: Envelope = serde_json::from_slice(&repo.get("keys.json", MAX_META).context("keys.json (signed key list) missing; is the repository signed?")?).context("keys.json")?;
     check(&kenv, root).context("keys.json: not signed by the trusted root key")?;
     let keys: KeysPayload = serde_json::from_str(&kenv.payload)?;
     if keys.format != 1 {
@@ -213,7 +251,7 @@ pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path) -> Result<Ind
     if keys.expires < t {
         bail!("keys.json expired {} s ago (re-delegate with the root key)", t - keys.expires);
     }
-    let ienv: Envelope = serde_json::from_slice(&repo.get("index.json")?).context("index.json (not a signed envelope?)")?;
+    let ienv: Envelope = serde_json::from_slice(&repo.get("index.json", MAX_META)?).context("index.json (not a signed envelope?)")?;
     let signer = ienv.key.as_deref().ok_or_else(|| anyhow!("index.json has no signer key"))?;
     if !keys.keys.iter().any(|k| k == signer) {
         bail!("index.json is signed by {signer}, which the root key has not delegated");
@@ -222,6 +260,12 @@ pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path) -> Result<Ind
     let idx: IndexPayload = serde_json::from_str(&ienv.payload)?;
     if idx.format != 1 {
         bail!("index.json format {} is not supported by this client", idx.format);
+    }
+    for (v, e) in &idx.versions {
+        let blobs = e.packed.iter().map(|p| &p.blob).chain(e.delta.iter().map(|d| &d.blob));
+        if v.parse::<u32>().is_err() || e.delta.as_ref().is_some_and(|d| d.from.parse::<u32>().is_err()) || blobs.clone().any(|b| !crate::util::is_content_hash(b)) {
+            bail!("index.json: malformed entry for version {v}");
+        }
     }
     if idx.repo_id != keys.repo_id {
         bail!("index.json repo id '{}' differs from keys.json '{}'", idx.repo_id, keys.repo_id);

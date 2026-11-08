@@ -71,9 +71,11 @@ deltaforge-nx verify --retail <retail root> --work <work dir> --version 3840
 **Repository layout** (everything is immutable except `index.json`):
 
 ```
-index.json                 list of published versions
+keys.json                  root-signed list of release keys
+index.json                 release-signed: per version the manifest's hash and size, plus the blobs of
+                           the packed manifest (zstd) and of a delta from the previous version's manifest
 manifests/<version>.json   overlay entries (path, hash, size, recipes) + retail archives the engine mounts
-blobs/<sha256 hex>         patch or FAF-authored file, named by its hash
+blobs/<sha256 hex>         patch, FAF-authored file, packed manifest or manifest delta, named by its hash
 ```
 
 **`publish`** (server). Resolves each version, drops parts the engine never mounts, omits entries that
@@ -104,7 +106,10 @@ a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
 **`install`** (client).
 1. Indexes the retail install once (cached in `<work>/retail_index.jsonl`; `--rescan` forces it). Retail is
    never modified, and nothing is uploaded.
-2. Fetches `manifests/<version>.json`.
+2. Verifies the signed index and gets the manifest the cheapest way: from its own copy (reinstall), by
+   applying the delta chain to the newest manifest it holds (an update: ~10-150 KB instead of ~4 MB),
+   or as the packed manifest (fresh: ~1 MB); every step is checked against the signed hash. Every
+   download is capped at the size the signed index or manifest states.
 3. For each distinct content hash picks the cheapest way to build it: a recipe whose sources it holds
    (retail content or content already in the store), or a chain of recipes through intermediate
    contents listed in the manifest's `aux` (the exe is chained from build to build; intermediates

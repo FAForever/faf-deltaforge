@@ -91,6 +91,71 @@ fn publish_install_verify_both_editions() {
 }
 
 #[test]
+fn manifests_travel_as_deltas() {
+    use deltaforge_nx::client::manifest::Via;
+    let w = World::new("mdelta");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    let idx = sign::read_index(&w.repo).unwrap();
+    for v in ["100", "101", "102"] {
+        let e = &idx.versions[v];
+        assert!(e.packed.as_ref().unwrap().size < e.size, "{v}: packed smaller than plain");
+    }
+    assert!(idx.versions["100"].delta.is_none(), "first version has no predecessor");
+    assert_eq!(idx.versions["102"].delta.as_ref().unwrap().from, "101");
+
+    let work = w.work("a");
+    let r = install(&w, &local, &w.steam, &work, 100).unwrap();
+    assert_eq!((r.manifest_via, r.manifest_bytes), (Via::Packed, idx.versions["100"].packed.as_ref().unwrap().size));
+    let r = install(&w, &local, &w.steam, &work, 101).unwrap();
+    assert_eq!(r.manifest_via, Via::Delta { from: 100, steps: 1 });
+    assert_eq!(r.manifest_bytes, idx.versions["101"].delta.as_ref().unwrap().size);
+    assert_eq!(install(&w, &local, &w.steam, &work, 101).unwrap().manifest_via, Via::Cached);
+
+    // two steps: hold only 100, install 102
+    let work = w.work("b");
+    install(&w, &local, &w.steam, &work, 100).unwrap();
+    assert_eq!(install(&w, &local, &w.steam, &work, 102).unwrap().manifest_via, Via::Delta { from: 100, steps: 2 });
+    assert_verified(&w, &w.steam, &work, 102);
+
+    // a damaged held manifest is never used as a base
+    let work = w.work("c");
+    install(&w, &local, &w.steam, &work, 100).unwrap();
+    let held = work.join("manifests/100.json");
+    let mut b = std::fs::read(&held).unwrap();
+    b[20] ^= 1;
+    std::fs::write(&held, b).unwrap();
+    assert_eq!(install(&w, &local, &w.steam, &work, 101).unwrap().manifest_via, Via::Packed);
+    assert_verified(&w, &w.steam, &work, 101);
+
+    // a tampered delta blob is rejected
+    let work = w.work("d");
+    install(&w, &local, &w.steam, &work, 101).unwrap();
+    let delta = w.repo.join("blobs").join(hash_hex(&idx.versions["102"].delta.as_ref().unwrap().blob));
+    let good = std::fs::read(&delta).unwrap();
+    std::fs::write(&delta, vec![0u8; good.len()]).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &work, 102)).contains("corrupt"));
+    std::fs::write(&delta, good).unwrap();
+
+    // republishing the same versions reproduces the same manifests and reuses every packed/delta blob
+    let before = std::fs::read_dir(w.repo.join("blobs")).unwrap().count();
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    assert_eq!(sign::read_index(&w.repo).unwrap().versions, idx.versions);
+    assert_eq!(std::fs::read_dir(w.repo.join("blobs")).unwrap().count(), before);
+    // republishing 101 alone changes its manifest (its exe becomes an anchor): 101 and the delta
+    // 101 -> 102 are rebuilt, 100 is reused
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[101])).unwrap();
+    let now = sign::read_index(&w.repo).unwrap().versions;
+    assert_eq!(now["100"], idx.versions["100"]);
+    assert_ne!(now["101"].sha256, idx.versions["101"].sha256);
+    assert_eq!(now["102"].packed, idx.versions["102"].packed);
+    assert_ne!(now["102"].delta, idx.versions["102"].delta);
+    let work = w.work("e");
+    install(&w, &local, &w.steam, &work, 101).unwrap();
+    assert_eq!(install(&w, &local, &w.steam, &work, 102).unwrap().manifest_via, Via::Delta { from: 101, steps: 1 });
+}
+
+#[test]
 fn signature_attacks_are_rejected() {
     let w = World::new("sig");
     let local = Repo::Local(w.repo.clone());
@@ -98,13 +163,20 @@ fn signature_attacks_are_rejected() {
     let work = w.work("a");
     let s1 = install(&w, &local, &w.steam, &work, 100).unwrap().sequence.unwrap();
 
-    // tampered manifest
-    let mp = w.repo.join("manifests/100.json");
+    // tampered manifest (the plain file, for a client that has to fall back to it) and tampered packed blob
+    let idx = sign::read_index(&w.repo).unwrap();
+    let packed = w.repo.join("blobs").join(hash_hex(&idx.versions["100"].packed.as_ref().unwrap().blob));
+    let (good_packed, mp) = (std::fs::read(&packed).unwrap(), w.repo.join("manifests/100.json"));
     let good = std::fs::read(&mp).unwrap();
+    std::fs::write(&packed, &good_packed[..good_packed.len() - 1]).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &w.work("t1"), 100)).contains("corrupt"));
+    std::fs::remove_file(&packed).unwrap(); // packed blob missing: no silent fallback either
+    assert!(err_text(install(&w, &local, &w.steam, &w.work("t2"), 100)).contains("not found"));
+    std::fs::write(&packed, &good_packed).unwrap();
     let mut bad = good.clone();
-    bad.push(b' ');
+    bad[10] ^= 1;
     std::fs::write(&mp, &bad).unwrap();
-    assert!(err_text(install(&w, &local, &w.steam, &work, 100)).contains("does not match the signed index"));
+    install(&w, &local, &w.steam, &w.work("t3"), 100).unwrap(); // the plain file is not used when packed exists
     std::fs::write(&mp, &good).unwrap();
 
     // rollback: an older index after the client has seen a newer one
@@ -152,6 +224,14 @@ fn client_handles_damage_and_hostile_input() {
     let good = std::fs::read(&blob).unwrap();
     std::fs::write(&blob, b"junk").unwrap();
     assert!(err_text(install(&w, &local, &w.steam, &w.work("corrupt"), 100)).contains("corrupt"));
+    // larger than the signed manifest says: refused before it is read (HTTP: by Content-Length / limit)
+    std::fs::write(&blob, vec![0u8; good.len() + 1]).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &w.work("big"), 100)).contains("larger than"));
+    let base = common::http::serve(common::http::static_files(w.repo.clone()));
+    let http = Repo::parse(&base, &deltaforge_nx::repo::transport::Opts::default()).unwrap();
+    let t = std::time::Instant::now();
+    assert!(err_text(install(&w, &http, &w.steam, &w.work("big-http"), 100)).contains("larger than"));
+    assert!(t.elapsed().as_secs() < 2, "an oversized body is not retried");
     std::fs::write(&blob, &good).unwrap();
 
     // a tree file written to (hard-linked into the store) is detected and rebuilt
@@ -230,7 +310,7 @@ fn push_and_http_transports() {
         install(&w, &repo, retail, &work, 101).unwrap();
         assert_verified(&w, retail, &work, 101);
     }
-    assert!(err_text(install(&w, &repo, &w.steam, &w.work("x"), 999)).contains("not published"));
+    assert!(err_text(install(&w, &repo, &w.steam, &w.work("x"), 999)).contains("not listed in the signed index"));
 }
 
 #[test]

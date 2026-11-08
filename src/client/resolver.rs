@@ -132,7 +132,8 @@ impl Resolver<'_> {
             return Ok(srcs.swap_remove(0)); // Manifest::validate guarantees exactly one source
         }
         let bh = r.blob.as_ref().ok_or_else(|| anyhow!("recipe without blob"))?;
-        let blob = self.repo.get(&format!("blobs/{}", hash_hex(bh))).with_context(|| format!("blob {bh}"))?;
+        // at most the size the signed manifest promises: a hostile mirror cannot make us read more
+        let blob = self.repo.get(&format!("blobs/{}", hash_hex(bh)), r.blob_size).with_context(|| format!("blob {bh}"))?;
         if &content_hash(&blob) != bh {
             bail!("{path}: blob {bh} corrupt");
         }
