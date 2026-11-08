@@ -14,6 +14,7 @@
 //!     ├── verify ─── installed tree vs reference straight from the legacy zips
 //!     └── analysis ─ measurement commands (phases 1-3), not needed for publish/install
 //!
+//!   config ─── persisted client settings (flag > env > config file > default)
 //!   shared: util (hashes, paths, atomic writes), codec (zstd / bsdiff), leak (retail window index)
 //! ```
 //!
@@ -27,6 +28,7 @@
 pub mod analysis;
 pub mod client;
 pub mod codec;
+pub mod config;
 pub mod leak;
 pub mod legacy;
 pub mod publish;

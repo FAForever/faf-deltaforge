@@ -16,6 +16,8 @@ OUT=${OUT:-work/e2e-real}
 STEAM=${STEAM:-"$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"}
 GOG=${GOG:-"$HOME/faf/faf-gog"}
 BIN=target/release/faf-deltaforge
+# reproducible: never pick up the config file of the user running the script
+export FAF_DELTAFORGE_CONFIG=/dev/null
 
 cargo build --release --quiet
 rm -rf "$OUT/repo" "$OUT/work-"*

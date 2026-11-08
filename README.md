@@ -199,6 +199,39 @@ produces garbage only after republishing with other settings, an input fix or an
 
 `scripts/e2e-real.sh` runs steps 4, 5, 7 and 8 for a few versions on both editions.
 
+## Configuration
+
+A player should not retype the retail path, repository and key on every run. `install` and `verify`
+read their defaults from a TOML file (`faf-deltaforge config path` prints where: `~/.config/faf-deltaforge/config.toml`
+on Linux, `%APPDATA%\faf-deltaforge\config.toml` on Windows; `--config FILE` or `$FAF_DELTAFORGE_CONFIG` pick another).
+
+Easiest first step: `faf-deltaforge init` is an interactive questionnaire. It asks for the retail install
+(pre-filled when it finds a Steam or GOG install in a usual place), the repository and the root public key,
+then for the optional settings (work directory, channel, cache limit, versions to keep, and the S3 endpoint and
+region if the repository is `s3://`), each with its default in brackets: Enter accepts it. A default you accept
+is not written to the file, so it keeps following future changes of the built-in default. Existing settings
+are offered as the defaults, so running it again to change something is safe. Answers can also be given as
+flags (`init --retail DIR --repo URL --pubkey KEY --work DIR`); without a terminal that is the only way, and
+the three required values must then be given or already be in the file. Single values are changed with
+`config set`:
+
+```sh
+faf-deltaforge config set retail "$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"
+faf-deltaforge config set repo https://cdn.example/faf
+faf-deltaforge config set pubkey /path/to/root.pub       # hex or a key file; validated when set
+faf-deltaforge install                                   # newest version of the stable channel
+faf-deltaforge config show                               # what is set (and where)
+faf-deltaforge config unset retail
+```
+
+Keys: `repo`, `pubkey`, `retail`, `work` (default: the platform data directory, `~/.local/share/faf-deltaforge`),
+`channel`, `cache_mb`, `keep_trees`, `s3_endpoint`, `s3_region`. Precedence per setting: **flag >
+environment variable (`FAF_DELTAFORGE_REPO`, `_PUBKEY`, `_RETAIL`, `_WORK`, `_CHANNEL`) > config file >
+built-in default.** The file is checked strictly (an unknown key is an error, not ignored), `config set`
+validates values and stores paths absolute; in a hand-edited file relative paths are relative to the
+file. `--insecure` is deliberately not configurable. The publisher commands (`publish`, `push`, `gc`)
+do not read the file.
+
 How it works (repository format, publish stages, compliance gate, install, client cache, trust model,
 invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NEXT.md`](DESIGN-NEXT.md) 3.13.
 
@@ -222,6 +255,7 @@ invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NE
   `--channel` (default `stable`), `--version` (default: the channel's newest). `--cache-mb` limits the
   content store (default 3072, 0 = unlimited), `--keep-trees` the number of version trees kept per
   channel (default 3); `--rescan` re-indexes the retail install.
+- Persisted settings: `faf-deltaforge config set|unset|show|path` (see "Configuration" below).
 - `delegate`: `--release-pub <key>[=<channel>,...]`, repeatable; without channels a key may sign all.
 - `<repo>` is a directory, `http(s)://host/base` or `s3://bucket/prefix`. For S3 give `--s3-endpoint`
   (or `$AWS_ENDPOINT_URL`) and optionally `--s3-region` (or `$AWS_REGION`); URLs are path-style

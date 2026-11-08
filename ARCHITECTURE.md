@@ -165,7 +165,11 @@ the bucket) through the transport's `list` and `delete`:
 ## 6. Client: `install`
 
 `install` (`src/client/`) needs only the repository, the player's retail install, a work directory
-and the root public key.
+and the root public key. These (and the cache limits, channel, S3 endpoint) come from flags,
+environment variables or the persisted config file (`src/config.rs`, `init`, `config set|show|unset|path`;
+precedence flag > env > file > default). The config is resolved in `main.rs` only: the library takes
+explicit options and never reads it. It holds the root public key, i.e. a trust anchor, with the same
+protection as a `--pubkey` flag (the user's own file); `--insecure` is never read from it.
 
 ```
 lock work dir ─► retail index ─► verify keys.json + channel index ─► get manifest ─► validate
@@ -268,6 +272,7 @@ src/
                    measurement commands' results)
   lib.rs           module map
   util.rs          hashes, path checks, atomic writes, zip reads
+  config.rs        persisted client settings (TOML in the platform config dir), strict parsing
   codec.rs         zstd (with prefix) and bsdiff, both directions
   leak.rs          retail window index (compliance measurement)
   legacy/          inputs: history (CSV rows, parts, classification), release (versions from an

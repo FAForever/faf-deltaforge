@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use faf_deltaforge::config::{self, Config};
 use faf_deltaforge::legacy::release::Release;
 use faf_deltaforge::legacy::Inputs;
 use faf_deltaforge::publish::{GateConfig, PublishConfig, SignConfig};
@@ -62,6 +63,14 @@ struct S3Args {
 }
 
 impl S3Args {
+    /// Fill what the flags leave open from the config file (client commands only: the publisher's
+    /// push/gc take their endpoint from flags and the environment).
+    fn with_config(mut self, cfg: &Config) -> Self {
+        self.s3_endpoint = self.s3_endpoint.or_else(|| cfg.s3_endpoint.clone());
+        self.s3_region = self.s3_region.or_else(|| cfg.s3_region.clone());
+        self
+    }
+
     fn repo(self, spec: &str) -> Result<Repo> {
         Repo::parse(spec, &transport::Opts { s3_endpoint: self.s3_endpoint, s3_region: self.s3_region, s3_credentials: transport::Credentials::FromEnv })
     }
@@ -124,6 +133,10 @@ struct Cli {
     /// Less log output (-q warnings only, -qq errors only)
     #[arg(short, long, global = true, action = clap::ArgAction::Count, conflicts_with = "verbose")]
     quiet: u8,
+    /// Config file with defaults for the client commands (default: the platform config directory, see
+    /// `config path`); precedence is flag > environment variable > config file > built-in default
+    #[arg(long, global = true, env = config::ENV_CONFIG, value_name = "FILE")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -160,6 +173,18 @@ fn say(x: impl Display) {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the config file's location and its settings
+    Show,
+    /// Print the config file's location
+    Path,
+    /// Set a key (validated; paths are stored absolute)
+    Set { key: String, value: String },
+    /// Remove a key (back to the default)
+    Unset { key: String },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     // ------------------------------------------------------------------ prototype
     /// Server: publish versions into a channel of a static repository (manifests + blobs + index)
@@ -167,7 +192,7 @@ enum Cmd {
         #[command(flatten)]
         inp: InputArgs,
         /// Repository directory to write
-        #[arg(long, default_value = "work/repo")]
+        #[arg(long)]
         repo: PathBuf,
         /// Channel to publish into
         #[arg(long, default_value = DEFAULT_CHANNEL)]
@@ -203,7 +228,7 @@ enum Cmd {
     },
     /// Upload a local repository directory to s3://bucket/prefix (or another directory); never deletes
     Push {
-        #[arg(long, default_value = "work/repo")]
+        #[arg(long)]
         from: PathBuf,
         #[arg(long)]
         to: String,
@@ -213,7 +238,7 @@ enum Cmd {
     /// Server: remove objects no channel references (dry run unless --delete); checks completeness
     Gc {
         /// Repository: directory or s3://bucket/prefix
-        #[arg(long, default_value = "work/repo")]
+        #[arg(long)]
         repo: String,
         #[command(flatten)]
         s3: S3Args,
@@ -229,37 +254,42 @@ enum Cmd {
         check: bool,
     },
     /// Client: build the tree for a version from a repository and a local retail install
+    ///
+    /// Settings left out are read from the config file (`config set`); see `config --help`.
     Install {
-        /// Repository: directory, http(s)://host/base, or s3://bucket/prefix
-        #[arg(long, default_value = "work/repo")]
-        repo: String,
+        /// Repository: directory, http(s)://host/base, or s3://bucket/prefix [config: repo]
+        #[arg(long, env = "FAF_DELTAFORGE_REPO")]
+        repo: Option<String>,
         #[command(flatten)]
         s3: S3Args,
-        /// Trusted root public key (hex or file)
-        #[arg(long)]
+        /// Trusted root public key (hex or file) [config: pubkey]
+        #[arg(long, env = "FAF_DELTAFORGE_PUBKEY")]
         pubkey: Option<String>,
-        /// Install without verifying signatures (development only)
+        /// Install without verifying signatures (development only; never taken from the config)
         #[arg(long)]
         insecure: bool,
-        /// Retail install root (read only)
-        #[arg(long)]
-        retail: PathBuf,
-        /// Work directory (retail index, content store, trees)
-        #[arg(long)]
-        work: PathBuf,
-        #[arg(long, default_value = DEFAULT_CHANNEL)]
-        channel: String,
+        /// Retail install root (read only) [config: retail]
+        #[arg(long, env = "FAF_DELTAFORGE_RETAIL")]
+        retail: Option<PathBuf>,
+        /// Work directory (retail index, content store, trees) [config: work; default: the platform data
+        /// directory, e.g. ~/.local/share/faf-deltaforge]
+        #[arg(long, env = "FAF_DELTAFORGE_WORK")]
+        work: Option<PathBuf>,
+        /// Channel [config: channel; default stable]
+        #[arg(long, env = "FAF_DELTAFORGE_CHANNEL")]
+        channel: Option<String>,
         /// Version to install (default: the channel's newest)
         #[arg(long)]
         version: Option<u32>,
         /// Content store limit in MB (0 = unlimited): contents no kept tree references are evicted (least
         /// recently used first); if still over, the oldest trees (never the current one) are removed
-        #[arg(long, default_value_t = 3072)]
-        cache_mb: u64,
+        /// [config: cache_mb; default 3072]
+        #[arg(long)]
+        cache_mb: Option<u64>,
         /// Keep the trees of this many most recently installed versions per channel (0 = all); pruned
-        /// trees are rebuilt from the store without downloads
-        #[arg(long, default_value_t = 3)]
-        keep_trees: usize,
+        /// trees are rebuilt from the store without downloads [config: keep_trees; default 3]
+        #[arg(long)]
+        keep_trees: Option<usize>,
         #[arg(long)]
         rescan: bool,
     },
@@ -267,15 +297,50 @@ enum Cmd {
     Verify {
         #[command(flatten)]
         inp: InputArgs,
-        #[arg(long)]
-        retail: PathBuf,
-        #[arg(long)]
-        work: PathBuf,
-        #[arg(long, default_value = DEFAULT_CHANNEL)]
-        channel: String,
+        /// Retail install root [config: retail]
+        #[arg(long, env = "FAF_DELTAFORGE_RETAIL")]
+        retail: Option<PathBuf>,
+        /// Work directory [config: work; default: the platform data directory]
+        #[arg(long, env = "FAF_DELTAFORGE_WORK")]
+        work: Option<PathBuf>,
+        /// Channel [config: channel; default stable]
+        #[arg(long, env = "FAF_DELTAFORGE_CHANNEL")]
+        channel: Option<String>,
         #[arg(long)]
         version: u32,
     },
+    /// First-time setup: write the config file (retail install, repository, root public key)
+    ///
+    /// Values come from the flags; what is missing is asked for on a terminal (the retail install is
+    /// pre-filled when found in a usual Steam/GOG location). Existing settings are kept and offered as
+    /// the default, so running it again is safe. Without a terminal, missing values are an error.
+    Init {
+        /// Retail install root (the folder with bin/SupremeCommander.exe)
+        #[arg(long)]
+        retail: Option<PathBuf>,
+        /// Repository: http(s)://host/base, s3://bucket/prefix or a directory
+        #[arg(long)]
+        repo: Option<String>,
+        /// Trusted root public key (hex or file)
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Work directory (default: the platform data directory; not asked for)
+        #[arg(long)]
+        work: Option<PathBuf>,
+    },
+    /// Persisted settings: show, set, unset, path
+    ///
+    /// The config file holds defaults for `install` and `verify` (keys: repo, pubkey, retail, work,
+    /// channel, cache_mb, keep_trees, s3_endpoint, s3_region), so a player sets them once:
+    ///
+    ///   faf-deltaforge config set retail "~/.steam/steam/steamapps/common/Supreme Commander Forged Alliance"
+    ///   faf-deltaforge config set repo https://cdn.example/faf
+    ///   faf-deltaforge config set pubkey /path/to/root.pub
+    ///   faf-deltaforge install
+    ///
+    /// Precedence: flag > environment variable (FAF_DELTAFORGE_<KEY>) > config file > default.
+    #[command(subcommand)]
+    Config(ConfigCmd),
     /// Generate an Ed25519 key pair: <OUT>.key (secret) and <OUT>.pub (public)
     Keygen {
         #[arg(long)]
@@ -293,7 +358,8 @@ enum Cmd {
         repo_id: String,
         #[arg(long, default_value_t = 365)]
         valid_days: u64,
-        #[arg(long, default_value = "work/repo/keys.json")]
+        /// Where to write keys.json (inside the repository directory)
+        #[arg(long)]
         out: PathBuf,
     },
 
@@ -427,7 +493,7 @@ enum Cmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose, cli.quiet);
-    match run(cli.cmd) {
+    match run(cli.cmd, cli.config.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // the chain, one cause per line; messages can carry repository text, so escape them
@@ -441,7 +507,142 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: Cmd) -> Result<()> {
+fn need_retail(flag: Option<PathBuf>, cfg: &Config) -> Result<PathBuf> {
+    flag.or_else(|| cfg.retail.clone()).ok_or_else(|| anyhow::anyhow!("give the retail install with --retail <dir> or `faf-deltaforge config set retail <dir>`"))
+}
+
+fn work_dir(flag: Option<PathBuf>, cfg: &Config) -> Result<PathBuf> {
+    flag.or_else(|| cfg.work.clone()).or_else(config::default_work).ok_or_else(|| anyhow::anyhow!("give a work directory with --work <dir> or `faf-deltaforge config set work <dir>`"))
+}
+
+/// Ask on stderr, read a line from stdin; `None` = end of input.
+fn prompt(label: &str, default: Option<&str>) -> Result<Option<String>> {
+    use std::io::BufRead;
+    match default {
+        Some(d) => eprint!("{label} [{d}]: "),
+        None => eprint!("{label}: "),
+    }
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let l = line.trim();
+    Ok(Some(if l.is_empty() { default.unwrap_or("").to_string() } else { l.to_string() }))
+}
+
+fn init_cmd(explicit: Option<&std::path::Path>, retail: Option<PathBuf>, repo: Option<String>, pubkey: Option<String>, work: Option<PathBuf>) -> Result<()> {
+    use std::io::IsTerminal;
+    let path = config::resolve_path(explicit)?;
+    let mut cfg = if path.exists() { Config::load(Some(&path))? } else { Config::default() };
+    let interactive = std::io::stdin().is_terminal();
+    let detected = config::detect_retail();
+    if interactive {
+        eprintln!("Setting up {} (Enter accepts the value in brackets)", path.display());
+        if detected.len() > 1 {
+            eprintln!("Forged Alliance installs found:");
+            for d in &detected {
+                eprintln!("  {}", d.display());
+            }
+        }
+    }
+    let s = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
+    let mut flags: std::collections::HashMap<&str, Option<String>> = [("retail", s(retail)), ("repo", repo), ("pubkey", pubkey), ("work", s(work))].into();
+    // (key, question, built-in default, required)
+    let questions: [(&str, &str, Option<String>, bool); 7] = [
+        ("retail", "Forged Alliance install folder", detected.first().map(|d| d.display().to_string()), true),
+        ("repo", "Repository URL or directory", None, true),
+        ("pubkey", "Root public key (hex or key file)", None, true),
+        ("work", "Work directory for the download cache and installed versions", config::default_work().map(|d| d.display().to_string()), false),
+        ("channel", "Channel (stable, develop)", Some(DEFAULT_CHANNEL.to_string()), false),
+        ("cache_mb", "Download cache limit in MB (0 = unlimited)", Some(config::DEFAULT_CACHE_MB.to_string()), false),
+        ("keep_trees", "Installed versions to keep (0 = all)", Some(config::DEFAULT_KEEP_TREES.to_string()), false),
+    ];
+    for (key, label, builtin, required) in questions {
+        if let Some(v) = flags.remove(key).flatten() {
+            cfg.set(key, &v)?;
+            continue;
+        }
+        let existing = cfg.get(key)?;
+        if !interactive {
+            if required && existing.is_none() {
+                bail!("{key} is missing: give --{key} <value> (or run `init` on a terminal)");
+            }
+            continue;
+        }
+        let default = existing.clone().or(builtin.clone());
+        loop {
+            match prompt(label, default.as_deref())? {
+                None => bail!("no input; {key} not set (nothing written)"),
+                Some(v) if v.is_empty() && !required => break,
+                Some(v) if v.is_empty() => eprintln!("{key} is required"),
+                // the built-in default stays implicit, so a later change of it takes effect
+                Some(v) if existing.is_none() && Some(&v) == builtin.as_ref() && !required => break,
+                Some(v) => match cfg.set(key, &v) {
+                    Ok(()) => break,
+                    Err(e) => eprintln!("{e:#}"),
+                },
+            }
+        }
+    }
+    // an S3 repository is the only reason to ask for its endpoint
+    if interactive && cfg.repo.as_deref().is_some_and(|r| r.starts_with("s3://")) {
+        for (key, label) in [("s3_endpoint", "S3 endpoint URL (empty = AWS)"), ("s3_region", "S3 region (empty = default)")] {
+            let existing = cfg.get(key)?;
+            loop {
+                match prompt(label, existing.as_deref())? {
+                    None => bail!("no input; {key} not set (nothing written)"),
+                    Some(v) if v.is_empty() => break,
+                    Some(v) => match cfg.set(key, &v) {
+                        Ok(()) => break,
+                        Err(e) => eprintln!("{e:#}"),
+                    },
+                }
+            }
+        }
+    }
+    cfg.save(&path)?;
+    say(format_args!("wrote {}", path.display()));
+    config_cmd(ConfigCmd::Show, explicit)?;
+    say("next: faf-deltaforge install");
+    Ok(())
+}
+
+fn config_cmd(c: ConfigCmd, explicit: Option<&std::path::Path>) -> Result<()> {
+    let path = config::resolve_path(explicit)?;
+    match c {
+        ConfigCmd::Path => say(path.display()),
+        ConfigCmd::Show => {
+            let cfg = if path.exists() { Config::load(Some(&path))? } else { Config::default() };
+            say(format_args!("# {}{}", path.display(), if path.exists() { "" } else { " (not created yet)" }));
+            for k in config::KEYS {
+                if let Some(v) = cfg.get(k)? {
+                    say(format_args!("{k} = {v}"));
+                }
+            }
+            if cfg.work.is_none() {
+                if let Some(w) = config::default_work() {
+                    say(format_args!("# work not set, default: {}", w.display()));
+                }
+            }
+        }
+        ConfigCmd::Set { key, value } => {
+            let mut cfg = if path.exists() { Config::load(Some(&path))? } else { Config::default() };
+            cfg.set(&key, &value)?;
+            cfg.save(&path)?;
+            say(format_args!("{key} = {} ({})", cfg.get(&key)?.unwrap_or_default(), path.display()));
+        }
+        ConfigCmd::Unset { key } => {
+            let mut cfg = if path.exists() { Config::load(Some(&path))? } else { Config::default() };
+            cfg.unset(&key)?;
+            cfg.save(&path)?;
+            say(format_args!("{key} unset ({})", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn run(cmd: Cmd, config_path: Option<&std::path::Path>) -> Result<()> {
     match cmd {
         Cmd::Publish { inp, repo, channel, keep, rewrite, versions, level, gate, exe_anchor_every, sign_key, repo_id, index_valid_days } => {
             let inputs = inp.inputs();
@@ -467,17 +668,32 @@ fn run(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Install { repo, s3, pubkey, insecure, retail, work, channel, version, cache_mb, keep_trees, rescan } => {
+            let cfg = Config::load(config_path)?;
+            let repo = repo.or_else(|| cfg.repo.clone()).ok_or_else(|| anyhow::anyhow!("give the repository with --repo <dir|url> or `faf-deltaforge config set repo <dir|url>`"))?;
+            let s3 = s3.with_config(&cfg);
+            let pubkey = pubkey.or_else(|| cfg.pubkey.clone());
             let root_key = match (&pubkey, insecure) {
                 (Some(p), false) => Some(sign::load_public_key(p)?),
                 (None, true) => None,
+                // an --insecure typed on the command line wins over a configured key
+                (Some(_), true) if cfg.pubkey.is_some() && pubkey == cfg.pubkey => None,
                 (Some(_), true) => bail!("--pubkey and --insecure exclude each other"),
-                (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
+                (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> or `config set pubkey` (or --insecure for development)"),
             };
+            let retail = need_retail(retail, &cfg)?;
+            let work = work_dir(work, &cfg)?;
+            let channel = channel.or_else(|| cfg.channel.clone()).unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
+            let cache_mb = cache_mb.or(cfg.cache_mb).unwrap_or(config::DEFAULT_CACHE_MB);
+            let keep_trees = keep_trees.or(cfg.keep_trees).unwrap_or(config::DEFAULT_KEEP_TREES);
             let o = client::InstallOptions { retail_root: &retail, work: &work, channel: &channel, version, cache_limit: cache_mb.saturating_mul(1 << 20), rescan, keep_trees, root_key: root_key.as_ref() };
             say(client::install(&s3.repo(&repo)?, &o)?);
             Ok(())
         }
         Cmd::Verify { inp, retail, work, channel, version } => {
+            let cfg = Config::load(config_path)?;
+            let retail = need_retail(retail, &cfg)?;
+            let work = work_dir(work, &cfg)?;
+            let channel = channel.or_else(|| cfg.channel.clone()).unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
             let r = verify::verify(&inp.inputs(), &retail, &work, &channel, version)?;
             say(&r);
             if !r.ok() {
@@ -485,6 +701,8 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Config(c) => config_cmd(c, config_path),
+        Cmd::Init { retail, repo, pubkey, work } => init_cmd(config_path, retail, repo, pubkey, work),
         Cmd::Keygen { out } => {
             let pk = sign::keygen(&out)?;
             say(format_args!("wrote {} (keep secret) and {}\npublic key: {}", out.with_extension("key").display(), out.with_extension("pub").display(), hex(pk.as_bytes())));

@@ -33,6 +33,8 @@ MAX_LEAK=${MAX_LEAK:-131072}
 STEAM=${STEAM:-"$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"}
 GOG=${GOG:-"$HOME/faf/faf-gog"}
 BIN=target/release/faf-deltaforge
+# reproducible: never pick up the config file of the user running the script
+export FAF_DELTAFORGE_CONFIG=/dev/null
 
 cargo build --release --quiet
 rm -rf "$OUT/repo" "$OUT/repo-legacy" "$OUT/mirror" "$OUT/work-"*
