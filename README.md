@@ -48,26 +48,72 @@ Version resolution: FAF version N uses, for each logical file (fileId), the row 
 
 ## The prototype: publish, push, install, verify
 
-```
-# 0. One-time: root key (keep offline) and release key; the root key delegates the release key
-deltaforge-nx keygen --out keys/root
+### Example: a repository from scratch
+
+Everything below runs from the repository root. Defaults point at the paths in the inputs table; on
+another machine set the three environment variables (or pass `--dir`, `--baseline`, `--roots`).
+
+```sh
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+STEAM="$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"
+GOG="$HOME/faf/faf-gog"
+export DFNX_LEGACY_DIR="$HOME/faf/legacy-featured-mod-files/updates_faf_files"
+export DFNX_BASELINES=out/steam.jsonl,out/gog.jsonl   # same order as DFNX_ROOTS
+export DFNX_ROOTS="$STEAM,$GOG"
+
+# 1. Inventories of the retail editions the repository supports (committed in out/; redo if they
+#    change or you add an edition). About 2 s each.
+deltaforge-nx scan-retail "$STEAM" -o out/steam.jsonl
+deltaforge-nx scan-retail "$GOG" -o out/gog.jsonl
+
+# 2. Check the legacy files against the MD5s in the version table (reads all 49 GB; the 3832 lesson:
+#    the tables themselves can be wrong, see DESIGN-NEXT.md 4.13)
+deltaforge-nx scan-faf
+
+# 3. Find retail content inside FAF files: writes out/derived_sources.csv, which publish uses as
+#    extra patch sources. Without it publish uses same-path sources only and more recipes fail the gate.
+deltaforge-nx compliance
+
+# 4. Keys, once. The root key signs only keys.json: keep root.key offline. The release key signs
+#    every index.json and lives with the publisher.
+deltaforge-nx keygen --out keys/root          # writes keys/root.key + keys/root.pub
 deltaforge-nx keygen --out keys/release
 deltaforge-nx delegate --root-key keys/root.key --release-pub keys/release.pub --out work/repo/keys.json
 
-# 1. Server side: build a static repository for some versions (needs retail + legacy files)
-deltaforge-nx publish --repo work/repo --versions 3830,3838,3840 --sign-key keys/release.key [--level 10]
+# 5. Publish. One run with all versions: the exe chain then has a single retail anchor.
+#    197 versions with rows, 3608..3840:
+VERSIONS=$(cut -d, -f3 data/updates_faf_files.csv | awk '$1 >= 3608' | sort -nu | paste -sd,)
+deltaforge-nx publish --repo work/repo --versions "$VERSIONS" --sign-key keys/release.key \
+    --max-leak 131072 --leak-report out/leak_gate.csv
+#    Fails if the compliance gate leaves an edition without a usable recipe; the report names them.
 
-# 2. Optional: upload it to an S3-compatible bucket
+# 6. Optional: upload to an S3-compatible bucket (blobs first, index.json last)
 export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
-deltaforge-nx push --from work/repo --to s3://bucket/prefix --s3-endpoint https://s3.example.org
+deltaforge-nx push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
+#    ... or serve the directory over HTTP for a test:
+python3 -m http.server -d work/repo 8080 &
 
-# 3. Client side: build the tree for a version from a repository and a local retail install
-deltaforge-nx install --repo <dir | https://host/base | s3://bucket/prefix> \
-    --pubkey keys/root.pub --retail <retail root> --work <work dir> --version 3840 [--cache-mb N] [--keep-trees N] [--s3-endpoint URL]
+# 7. Client: install a version against a local retail install. --repo is a directory, an
+#    http(s) URL or s3://bucket/prefix; only keys/root.pub has to ship with the client.
+deltaforge-nx install --repo http://localhost:8080 --pubkey keys/root.pub \
+    --retail "$STEAM" --work work/client-steam --version 3840
+#    -> work/client-steam/trees/3840/ (overlay files) + mounts.json (what to mount, in order)
+deltaforge-nx install --repo http://localhost:8080 --pubkey keys/root.pub \
+    --retail "$STEAM" --work work/client-steam --version 3838   # a replay: reuses the store, downloads only what differs
 
-# 4. Check an installed tree against the legacy FAF files
-deltaforge-nx verify --retail <retail root> --work <work dir> --version 3840
+# 8. Development check: the installed tree equals the files the engine sees with the legacy zips
+deltaforge-nx verify --retail "$STEAM" --work work/client-steam --version 3840
 ```
+
+**Later releases.** Publish into the same `--repo` with the full version list plus the new versions:
+publishing is deterministic, existing blobs are not rewritten, unchanged manifests keep their packed
+and delta blobs, and the index sequence increases. A run with only the new version would give its exe
+a fresh retail anchor instead of a patch from the previous build. Re-sign at least every
+`--index-valid-days` (default 30) by publishing again, or clients refuse the expired index.
+Then `push` again. A new release key only needs a new `delegate` with the root key.
+
+`scripts/e2e-real.sh` runs steps 4, 5, 7 and 8 for a few versions on both editions.
 
 How it works (repository format, publish stages, compliance gate, install, client cache, trust model,
 invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NEXT.md`](DESIGN-NEXT.md) 4.13.
