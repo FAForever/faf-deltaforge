@@ -57,9 +57,19 @@ pub fn bsdiff_encode(src: &[u8], dst: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn bsdiff_apply(src: &[u8], patch: &[u8], size_hint: usize) -> Result<Vec<u8>> {
-    let mut o = Vec::with_capacity(size_hint);
-    qbsdiff::Bspatch::new(patch)?.apply(src, &mut o)?;
+/// Apply a patch made by [`bsdiff_encode`]; `size` is the expected output size (from the manifest). A
+/// patch announcing another size is refused before anything is written, so it cannot make us allocate
+/// more than the manifest allows.
+pub fn bsdiff_apply(src: &[u8], patch: &[u8], size: usize) -> Result<Vec<u8>> {
+    let p = qbsdiff::Bspatch::new(patch)?;
+    if p.hint_target_size() != size as u64 {
+        bail!("bsdiff patch builds {} bytes, expected {size}", p.hint_target_size());
+    }
+    let mut o = Vec::with_capacity(size);
+    p.apply(src, &mut o)?;
+    if o.len() != size {
+        bail!("bsdiff output size {} != {size}", o.len());
+    }
     Ok(o)
 }
 
@@ -101,5 +111,10 @@ mod tests {
         let p = bsdiff_encode(&src, &dst).unwrap();
         assert!(p.len() < 5000);
         assert_eq!(bsdiff_apply(&src, &p, dst.len()).unwrap(), dst);
+        assert!(bsdiff_apply(&src, &p, dst.len() - 1).is_err(), "a patch for another size is refused");
+        // a patch whose header announces a huge target fails before writing anything
+        let mut huge = p.clone();
+        huge[24..32].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        assert!(bsdiff_apply(&src, &huge, dst.len()).unwrap_err().to_string().contains("expected"));
     }
 }

@@ -66,8 +66,8 @@ retail install, the root public key, and the repository URL.
 ## 4. The repository (contract between server and client)
 
 ```
-keys.json                              envelope, signed by the ROOT key: repo id, expiry, release
-                                       keys with the channels each may sign
+keys.json                              envelope, signed by the ROOT key: repo id, sequence, expiry,
+                                       release keys with the channels each may sign
 channels/<channel>/index.json          envelope, signed by a RELEASE key: repo id, channel, sequence,
                                        issued/expires, per version: manifest sha256 + size, packed
                                        blob, delta blob (from the previous listed version)
@@ -85,7 +85,8 @@ publish, `keys.json` only when the root key re-delegates. An envelope is `{paylo
 **Manifest** (`repo::format`): `format`, `version`, `mounted_retail` (archive names in mount order),
 `entries` (nodes: `path`, `hash`, `size`, `recipes`), `aux` (intermediate nodes). Clients reject a
 manifest that fails `Manifest::validate`: hashes must be `sha256:<64 hex>`, paths relative without
-`..`, archive names plain, recipe shapes must match their codec, sizes at most 1 GiB. Unknown codecs
+`..` and portable (no names or characters Windows rejects or rewrites, unique ignoring case, no file
+where another entry needs a directory), archive names plain, recipe shapes must match their codec, sizes at most 1 GiB. Unknown codecs
 are skipped (forward compatibility); an unknown `format` is refused.
 
 **Index entry** (`repo::sign::IndexEntry`): `sha256` and `size` of the plain manifest, `packed`
@@ -174,8 +175,8 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
 2. **Retail index**: inventory of the player's install (every loose file and archive entry with its
    hash), cached; rescanned if the work dir is used with another install.
 3. **Index**: `keys.json` must be signed by the root key, the channel's `index.json` by a key it
-   delegates for that channel; repo ids and channel match, neither expired, sequence not lower than
-   the highest seen for this repository and channel (`trust.json`). Without `--version` the client
+   delegates for that channel; repo ids and channel match, neither expired, sequences not lower than
+   the highest seen (`trust.json`: keys.json per repository, the index per repository and channel). Without `--version` the client
    installs the channel's newest listed version.
 4. **Manifest** (`client::manifest`): from the held copy (reinstall), else by applying the delta chain
    to the newest held manifest if cheaper than the packed one, else packed, else plain. Every step is
@@ -199,7 +200,7 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
 ```
 .lock                       held during an install
 retail_index.jsonl (.root)  inventory of the retail install (and which install it is)
-trust.json                  highest index sequence seen, per repo id and channel
+trust.json                  highest sequences seen: keys.json per repo id, index per repo id and channel
 manifests/<c>/<v>.json      per channel the 8 most recently used verified manifests (delta bases)
 store/<sha256 hex>          every built content, uncompressed, named by hash; shared by channels
 trees/<c>/<v>/...           overlay of version v of channel c: links into the store
@@ -227,8 +228,10 @@ root public key (shipped with the client)
   sizes; `keys.json`/`index.json`: 16 MiB). Oversize responses fail at once and are not retried.
 - Retail reads are hash-checked against the client's index, so a changed install cannot put wrong
   content into the store.
-- Rollback: a client refuses an index older than one it has seen for the same channel; expiry bounds
-  how long a stale index is accepted. An index cannot be replayed into another channel (the channel is
+- Rollback: a client refuses an index older than one it has seen for the same channel, and a keys.json
+  older than one it has seen for the repository (so a mirror cannot undo a re-delegation by replaying
+  the previous keys.json); expiry bounds how long a stale file is accepted by a client that has not
+  seen a newer one. An index cannot be replayed into another channel (the channel is
   in the signed payload).
 - Channel scoping: a key delegated only for `develop` cannot sign `stable`.
 - Limits: a stolen release key can sign its channels until the root re-delegates; there is no revocation list or

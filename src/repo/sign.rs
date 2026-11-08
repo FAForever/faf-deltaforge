@@ -57,6 +57,11 @@ pub struct Envelope {
 pub struct KeysPayload {
     pub format: u32,
     pub repo_id: String,
+    /// strictly increasing with every delegation; clients refuse a lower one than they have seen, so a
+    /// mirror cannot undo a re-delegation (the way to revoke a release key) by serving an older keys.json.
+    /// 0 in files written before it existed.
+    #[serde(default)]
+    pub sequence: u64,
     pub issued: u64,
     pub expires: u64,
     /// the release keys allowed to sign channel indexes
@@ -206,12 +211,23 @@ pub fn delegate(root_key: &Path, release_specs: &[String], repo_id: &str, valid_
     let root = load_signing_key(root_key)?;
     let keys: Vec<KeyEntry> = release_specs.iter().map(|p| parse_release_spec(p)).collect::<Result<_>>()?;
     let t = now();
-    let payload = serde_json::to_string(&KeysPayload { format: FORMAT, repo_id: repo_id.into(), issued: t, expires: t + valid_days * 86400, keys: keys.clone() })?;
+    // above the previous keys.json's sequence even within one second or with the clock moved back
+    let mut sequence = t;
+    if let Ok(b) = std::fs::read(out) {
+        let env: Envelope = serde_json::from_slice(&b).with_context(|| format!("{}: unreadable; move it away to start over", out.display()))?;
+        check(&env, &root.verifying_key()).with_context(|| format!("{}: not signed by this root key", out.display()))?;
+        let old: KeysPayload = serde_json::from_str(&env.payload).with_context(|| out.display().to_string())?;
+        if old.repo_id != repo_id {
+            bail!("{} is for repo id '{}', not '{repo_id}'", out.display(), old.repo_id);
+        }
+        sequence = sequence.max(old.sequence + 1);
+    }
+    let payload = serde_json::to_string(&KeysPayload { format: FORMAT, repo_id: repo_id.into(), sequence, issued: t, expires: t + valid_days * 86400, keys: keys.clone() })?;
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(out, serde_json::to_vec_pretty(&sign(payload, &root, false))?)?;
-    println!("wrote {} (valid {valid_days} days, repo id {repo_id})", out.display());
+    crate::util::write_atomic(out, &serde_json::to_vec_pretty(&sign(payload, &root, false))?)?;
+    println!("wrote {} (sequence {sequence}, valid {valid_days} days, repo id {repo_id})", out.display());
     for k in &keys {
         println!("  release key {} may sign: {}", k.key, k.channels.join(", "));
     }
@@ -353,11 +369,18 @@ pub fn verify_index(repo: &Repo, root: &VerifyingKey, work: &Path, channel: &str
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e).context("trust.json"),
     };
+    // keys.json under "<repo>/.keys" (a channel name never starts with '.')
+    let kkey = format!("{}/.keys", keys.repo_id);
+    let kseen = trust.get(&kkey).copied().unwrap_or(0);
+    if keys.sequence < kseen {
+        bail!("rollback: keys.json sequence {} is older than the {kseen} this client has already seen (an old key delegation is being replayed)", keys.sequence);
+    }
     let tkey = format!("{}/{channel}", idx.repo_id);
     let seen = trust.get(&tkey).copied().unwrap_or(0);
     if idx.sequence < seen {
         bail!("rollback: index sequence {} of channel '{channel}' is older than the {} this client has already seen", idx.sequence, seen);
     }
+    trust.insert(kkey, keys.sequence);
     trust.insert(tkey, idx.sequence);
     std::fs::create_dir_all(work)?;
     let tmp = work.join(".trust.json.tmp");
@@ -414,7 +437,7 @@ mod tests {
         let d = scratch("deleg");
         let root = key(1);
         let entry = |n: u8, chans: &[&str]| KeyEntry { key: hex(key(n).verifying_key().as_bytes()), channels: chans.iter().map(|c| c.to_string()).collect() };
-        let keys = KeysPayload { format: FORMAT, repo_id: "faf".into(), issued: 0, expires: now() + 100, keys: vec![entry(2, &["*"]), entry(4, &["develop"])] };
+        let keys = KeysPayload { format: FORMAT, repo_id: "faf".into(), sequence: 1, issued: 0, expires: now() + 100, keys: vec![entry(2, &["*"]), entry(4, &["develop"])] };
         std::fs::write(d.join("keys.json"), serde_json::to_vec(&sign(serde_json::to_string(&keys).unwrap(), &root, false)).unwrap()).unwrap();
         assert!(check_delegation(&d, &key(2), "faf", "stable").is_ok());
         assert!(check_delegation(&d, &key(3), "faf", "stable").is_err(), "undelegated key");

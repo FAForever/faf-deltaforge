@@ -17,7 +17,7 @@
 //! Removal renames the tree to a `.del-*` sibling first: if that fails (e.g. a running game holds a file
 //! open on Windows), the tree stays complete and keeps its references. Leftover `.del-*` folders are
 //! retried.
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,7 +76,13 @@ pub fn build(m: &Manifest, channel: &str, store: &Store, work: &Path, retail_roo
         let dst = tree.join(&e.path); // validated: relative, no '..'
         std::fs::create_dir_all(dst.parent().unwrap_or(&tree))?;
         let src = store.path(&e.hash);
-        if std::fs::hard_link(&src, &dst).is_err() {
+        if let Err(err) = std::fs::hard_link(&src, &dst) {
+            // Never copy onto an existing file: it would be a hard link into the store, and copying would
+            // overwrite another content there. The tree is new and the paths are unique (also ignoring
+            // case), so an existing file means the filesystem maps two names to one.
+            if dst.symlink_metadata().is_ok() {
+                bail!("{}: already exists in the new tree ({err}); the filesystem treats two entry paths as one", dst.display());
+            }
             std::fs::copy(&src, &dst)?;
         }
     }

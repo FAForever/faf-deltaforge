@@ -45,9 +45,30 @@ pub fn is_content_hash(h: &str) -> bool {
     h.strip_prefix("sha256:").is_some_and(|x| x.len() == 64 && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// A relative path with `/` separators that stays inside the directory it is joined to.
+/// A relative path with `/` separators that stays inside the directory it is joined to, and that every
+/// client filesystem stores under exactly this name: no characters or names Windows rejects or rewrites
+/// (`<>:"|?*\`, control characters, trailing dots or spaces, device names such as `CON` or `nul.lua`).
 pub fn is_safe_rel_path(p: &str) -> bool {
-    !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && !p.contains(':') && !p.contains('\0') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+    !p.is_empty() && !p.starts_with('/') && p.split('/').all(is_portable_component)
+}
+
+fn is_portable_component(c: &str) -> bool {
+    if c.is_empty() || c == "." || c == ".." || c.ends_with(['.', ' ']) {
+        return false;
+    }
+    if c.chars().any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')) {
+        return false;
+    }
+    // device names, with any extension ("nul.lua" is the device too)
+    let stem = c.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|d| d.is_ascii_digit() || "¹²³".contains(d)));
+    !(matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") || numbered("com") || numbered("lpt"))
+}
+
+/// The name under which a case-insensitive filesystem (NTFS, APFS by default) stores `p`: two paths
+/// with the same key are the same file there.
+pub fn path_collision_key(p: &str) -> String {
+    p.to_lowercase()
 }
 
 /// Write via a temporary file in the same directory and rename, so readers and crashes never see a
@@ -117,9 +138,13 @@ mod tests {
     #[test]
     fn safe_paths() {
         assert!(is_safe_rel_path("lua/ui/game.lua"));
-        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "c:/x", "a\\..\\b", "a/"] {
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "c:/x", "a\\..\\b", "a/", "lua/x.", "lua /x", "a/CON", "nul.lua", "x/com1.txt", "lpt9", "aux .lua", "a?b", "a\u{1}b", "file:stream"] {
             assert!(!is_safe_rel_path(bad), "{bad:?}");
         }
+        for ok in ["console.lua", "lua/aux_file.lua", "com10.lua", "a.b.c", "units/uel0001/uel0001_unit.bp"] {
+            assert!(is_safe_rel_path(ok), "{ok:?}");
+        }
+        assert_eq!(path_collision_key("Lua/A.lua"), path_collision_key("lua/a.lua"));
     }
 
     #[test]

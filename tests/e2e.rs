@@ -287,6 +287,22 @@ fn signature_attacks_are_rejected() {
     assert!(err_text(install(&w, &local, &w.steam, &work, 100)).contains("rollback"));
     std::fs::write(w.repo.join("channels/stable/index.json"), &new_index).unwrap();
 
+    // keys.json rollback: the root re-delegates (e.g. to revoke a release key); once a client has seen the
+    // new keys.json, a mirror serving the old one (still validly signed and unexpired) is refused
+    let kp = w.repo.join("keys.json");
+    let old_keys = std::fs::read(&kp).unwrap();
+    let old_seq = serde_json::from_str::<sign::KeysPayload>(&serde_json::from_slice::<sign::Envelope>(&old_keys).unwrap().payload).unwrap().sequence;
+    sign::delegate(&w.keys.join("root.key"), &[w.keys.join("release.pub").display().to_string()], "faf", 365, &kp).unwrap();
+    let new_keys = std::fs::read(&kp).unwrap();
+    let new_seq = serde_json::from_str::<sign::KeysPayload>(&serde_json::from_slice::<sign::Envelope>(&new_keys).unwrap().payload).unwrap().sequence;
+    assert!(new_seq > old_seq, "delegation sequence must increase ({old_seq} -> {new_seq})");
+    install(&w, &local, &w.steam, &work, 101).unwrap();
+    std::fs::write(&kp, &old_keys).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &work, 101)).contains("keys.json sequence"));
+    std::fs::write(&kp, &new_keys).unwrap();
+    // delegate refuses to overwrite a keys.json of another root (it could not raise its sequence)
+    assert!(err_text(sign::delegate(&w.keys.join("rogue.key"), &[w.keys.join("release.pub").display().to_string()], "faf", 365, &kp)).contains("not signed by this root key"));
+
     // a key the root has not delegated: publish refuses, and a hand-signed index is rejected
     let mut rogue_cfg = w.publish_config(&[100]);
     rogue_cfg.sign.key = Some(w.keys.join("rogue.key"));

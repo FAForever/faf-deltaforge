@@ -19,7 +19,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::util::{is_content_hash, is_safe_rel_path};
+use crate::util::{is_content_hash, is_safe_rel_path, path_collision_key};
 
 pub const MANIFEST_FORMAT: u32 = 1;
 
@@ -141,14 +141,22 @@ impl Manifest {
                 bail!("manifest: bad retail archive name {a:?}");
             }
         }
-        let mut paths: HashSet<&str> = HashSet::new();
+        // unique as a case-insensitive filesystem sees them: two entries must never land on one file, and
+        // a file must not be where another entry needs a directory
+        let mut paths: HashSet<String> = HashSet::new();
+        let mut dirs: HashSet<String> = HashSet::new();
         for e in &self.entries {
-            if !is_safe_rel_path(&e.path) || e.path == MOUNTS_FILE {
+            let key = path_collision_key(&e.path);
+            if !is_safe_rel_path(&e.path) || key == MOUNTS_FILE {
                 bail!("manifest: bad entry path {:?}", e.path);
             }
-            if !paths.insert(&e.path) {
-                bail!("manifest: duplicate entry path {:?}", e.path);
+            if !paths.insert(key.clone()) {
+                bail!("manifest: duplicate entry path {:?} (paths may differ only in case)", e.path);
             }
+            dirs.extend(key.match_indices('/').map(|(i, _)| key[..i].to_string()));
+        }
+        if let Some(p) = paths.iter().find(|p| dirs.contains(*p)) {
+            bail!("manifest: entry path {p:?} is also a directory of another entry");
         }
         for e in self.entries.iter().chain(&self.aux) {
             if !is_content_hash(&e.hash) {
@@ -220,6 +228,12 @@ mod tests {
         assert!(manifest(vec![node(MOUNTS_FILE, h(1), vec![])], vec![]).validate().is_err());
         assert!(manifest(vec![ok()], vec!["../../x.scd"]).validate().is_err());
         assert!(manifest(vec![ok(), ok()], vec![]).validate().is_err(), "duplicate path");
+        let upper = node("LUA/A.lua", h(2), vec![recipe(Codec::Zstd, vec![])]);
+        assert!(manifest(vec![ok(), upper], vec![]).validate().is_err(), "paths differing only in case");
+        assert!(manifest(vec![node("Mounts.JSON", h(1), vec![])], vec![]).validate().is_err());
+        let file_and_dir = node("lua", h(2), vec![recipe(Codec::Zstd, vec![])]);
+        assert!(manifest(vec![ok(), file_and_dir], vec![]).validate().is_err(), "a file where a directory is needed");
+        assert!(manifest(vec![node("lua/con.lua", h(1), vec![])], vec![]).validate().is_err(), "device name");
         assert!(manifest(vec![node("a", "sha256:../x".into(), vec![])], vec![]).validate().is_err());
         assert!(manifest(vec![node("a", h(1), vec![recipe(Codec::Copy, vec![])])], vec![]).validate().is_err(), "copy without source");
         assert!(manifest(vec![node("a", h(1), vec![recipe(Codec::Bsdiff, vec![h(2), h(3)])])], vec![]).validate().is_err());
