@@ -31,6 +31,9 @@ pub struct InstallOptions<'a> {
     pub cache_mb: u64,
     /// rescan the retail install even if an index exists
     pub rescan: bool,
+    /// keep the trees of this many most recently installed versions (the current one always), 0 = all;
+    /// the files stay in the store, so a pruned tree is rebuilt without downloads
+    pub keep_trees: usize,
     /// trusted root public key; None = `--insecure` (no signature checks)
     pub root_key: Option<&'a VerifyingKey>,
 }
@@ -45,6 +48,8 @@ pub struct InstallReport {
     pub hops: usize,
     pub tree: PathBuf,
     pub evicted: (usize, u64),
+    /// versions whose trees were removed
+    pub trees_pruned: Vec<u32>,
     /// index sequence that was verified (None with --insecure)
     pub sequence: Option<u64>,
     /// how the manifest was obtained and how many bytes that took
@@ -77,6 +82,7 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     })?;
 
     let tree = build_tree(&m, &store, o)?;
+    let trees_pruned = prune_trees(o.work, o.version, o.keep_trees)?;
     let keep: HashSet<&str> = m.entries.iter().map(|e| hash_hex(&e.hash)).collect();
     let evicted = if o.cache_mb > 0 { store.evict(&keep, o.cache_mb.saturating_mul(1 << 20))? } else { (0, 0) };
     let r = InstallReport {
@@ -88,12 +94,13 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         hops: stats.hops.into_inner(),
         tree,
         evicted,
+        trees_pruned,
         sequence,
         manifest_via: fetched.via,
         manifest_bytes: fetched.bytes,
     };
     println!(
-        "installed {} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {}; store evicted {} files ({:.1} MB)",
+        "installed {} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {} ({} old trees pruned); store evicted {} files ({:.1} MB)",
         o.version,
         t0.elapsed().as_secs_f64(),
         r.manifest_via,
@@ -105,6 +112,7 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         mb(r.download_bytes),
         r.hops,
         r.tree.display(),
+        r.trees_pruned.len(),
         r.evicted.0,
         mb(r.evicted.1)
     );
@@ -148,6 +156,32 @@ fn build_tree(m: &Manifest, store: &Store, o: &InstallOptions) -> Result<PathBuf
     });
     std::fs::write(tree.join(MOUNTS_FILE), serde_json::to_vec_pretty(&mounts)?)?;
     Ok(tree)
+}
+
+/// Remove all but the `keep` most recently installed trees (by the time their `mounts.json` was
+/// written); the current version's tree is always kept. A tree that cannot be removed (e.g. the game is
+/// running from it on a system that locks open files) is left for the next install.
+fn prune_trees(work: &Path, current: u32, keep: usize) -> Result<Vec<u32>> {
+    if keep == 0 {
+        return Ok(vec![]);
+    }
+    let mut trees: Vec<(bool, std::time::SystemTime, u32, PathBuf)> = vec![];
+    for e in std::fs::read_dir(work.join("trees"))? {
+        let p = e?.path();
+        let Some(v) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let t = p.join(MOUNTS_FILE).metadata().or_else(|_| p.metadata()).and_then(|m| m.modified())?;
+        trees.push((v == current, t, v, p));
+    }
+    trees.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))); // current first, then most recent
+    let mut pruned = vec![];
+    for (_, _, v, p) in trees.into_iter().skip(keep) {
+        match std::fs::remove_dir_all(&p) {
+            Ok(()) => pruned.push(v),
+            Err(e) => eprintln!("warning: could not remove old tree {}: {e}", p.display()),
+        }
+    }
+    pruned.sort();
+    Ok(pruned)
 }
 
 /// Inventory of the retail install, cached in the work dir. A work dir reused with another install

@@ -171,6 +171,10 @@ enum Cmd {
         /// Content store limit in MB (0 = unlimited); least recently used unused content is evicted
         #[arg(long, default_value_t = 0)]
         cache_mb: u64,
+        /// Keep the trees of this many most recently installed versions (0 = all); pruned trees are
+        /// rebuilt from the store without downloads
+        #[arg(long, default_value_t = 3)]
+        keep_trees: usize,
         #[arg(long)]
         rescan: bool,
     },
@@ -339,14 +343,14 @@ fn main() -> Result<()> {
             publish::publish(&inp.inputs(), &repo, &cfg).map(drop)
         }
         Cmd::Push { from, to, s3 } => publish::push::push(&from, &s3.repo(&to)?).map(drop),
-        Cmd::Install { repo, s3, pubkey, insecure, retail, work, version, cache_mb, rescan } => {
+        Cmd::Install { repo, s3, pubkey, insecure, retail, work, version, cache_mb, keep_trees, rescan } => {
             let root_key = match (&pubkey, insecure) {
                 (Some(p), false) => Some(sign::load_public_key(p)?),
                 (None, true) => None,
                 (Some(_), true) => bail!("--pubkey and --insecure exclude each other"),
                 (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
             };
-            let o = client::InstallOptions { retail_root: &retail, work: &work, version, cache_mb, rescan, root_key: root_key.as_ref() };
+            let o = client::InstallOptions { retail_root: &retail, work: &work, version, cache_mb, rescan, keep_trees, root_key: root_key.as_ref() };
             client::install(&s3.repo(&repo)?, &o).map(drop)
         }
         Cmd::Verify { inp, retail, work, version } => {

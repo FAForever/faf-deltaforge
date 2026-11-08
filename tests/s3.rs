@@ -23,7 +23,7 @@ fn bucket(endpoint: &str, c: Credentials) -> Repo {
 
 fn install(w: &World, repo: &Repo, work: &std::path::Path, v: u32) -> anyhow::Result<client::InstallReport> {
     let key = w.root_key();
-    client::install(repo, &InstallOptions { retail_root: &w.steam, work, version: v, cache_mb: 0, rescan: false, root_key: Some(&key) })
+    client::install(repo, &InstallOptions { retail_root: &w.steam, work, version: v, cache_mb: 0, rescan: false, keep_trees: 0, root_key: Some(&key) })
 }
 
 #[test]

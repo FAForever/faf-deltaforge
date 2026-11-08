@@ -18,7 +18,7 @@ fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> 
 
 fn install_with(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32, cache_mb: u64) -> Result<InstallReport> {
     let key = w.root_key();
-    client::install(repo, &InstallOptions { retail_root: retail, work, version, cache_mb, rescan: false, root_key: Some(&key) })
+    client::install(repo, &InstallOptions { retail_root: retail, work, version, cache_mb, rescan: false, keep_trees: 0, root_key: Some(&key) })
 }
 
 fn assert_verified(w: &World, retail: &Path, work: &Path, version: u32) {
@@ -156,6 +156,33 @@ fn manifests_travel_as_deltas() {
 }
 
 #[test]
+fn old_trees_are_pruned_and_rebuilt_from_the_store() {
+    use deltaforge_nx::client::manifest::Via;
+    let w = World::new("trees");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    let (work, key) = (w.work("a"), w.root_key());
+    let inst = |v: u32| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, version: v, cache_mb: 0, rescan: false, keep_trees: 2, root_key: Some(&key) }).unwrap();
+    let trees = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(work.join("trees")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    assert!(inst(100).trees_pruned.is_empty());
+    inst(101);
+    assert_eq!(inst(102).trees_pruned, [100]);
+    assert_eq!(trees(), ["101", "102"]);
+    // replay of the pruned version: tree rebuilt from the store, nothing downloaded; 101 is now the oldest
+    let r = inst(100);
+    assert_eq!((r.downloaded, r.manifest_via, r.trees_pruned.clone()), (0, Via::Cached, vec![101]));
+    assert_eq!(trees(), ["100", "102"]);
+    assert_verified(&w, &w.steam, &work, 100);
+    // reinstalling the current version keeps it (it is never pruned)
+    assert!(inst(100).trees_pruned.is_empty());
+    assert_eq!(trees(), ["100", "102"]);
+}
+
+#[test]
 fn signature_attacks_are_rejected() {
     let w = World::new("sig");
     let local = Repo::Local(w.repo.clone());
@@ -200,7 +227,7 @@ fn signature_attacks_are_rejected() {
 
     // a client that trusts another root
     let other = sign::load_public_key(&w.keys.join("rogue.pub").display().to_string()).unwrap();
-    let o = InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_mb: 0, rescan: false, root_key: Some(&other) };
+    let o = InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_mb: 0, rescan: false, keep_trees: 0, root_key: Some(&other) };
     assert!(err_text(client::install(&local, &o)).contains("not signed by the trusted root key"));
 
     // an expired index
@@ -263,7 +290,7 @@ fn client_handles_damage_and_hostile_input() {
     let mut m = manifest(&w, 100);
     m.entries[0].path = "../../../escaped.txt".into();
     std::fs::write(evil.join("manifests/100.json"), serde_json::to_vec(&m).unwrap()).unwrap();
-    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), version: 100, cache_mb: 0, rescan: false, root_key: None };
+    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), version: 100, cache_mb: 0, rescan: false, keep_trees: 0, root_key: None };
     assert!(err_text(client::install(&Repo::Local(evil), &o)).contains("bad entry path"));
     assert!(!w.root.join("escaped.txt").exists());
 }

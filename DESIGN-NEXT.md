@@ -358,7 +358,10 @@ editions. Open point: `publish` emits a retail-anchor exe recipe for EVERY build
 retail literals); the design wants one anchor per edition and a previous-build chain, which needs
 multi-hop chains in the client (not done), so the leak in the repository is far higher than the
 design intends. Hard disk note: the verify loops exhausted inodes (6.06 M) with many hard-linked
-trees; `install` keeps one tree per version by design, so a client should prune old trees.
+trees; `install` keeps one tree per version by design, so a client should prune old trees. (Done:
+`--keep-trees N`, default 3, keeps the trees of the N most recently installed versions; a pruned
+tree is rebuilt from the store without downloads. Held manifests are likewise kept by most recent
+use, so a replay of an old version keeps its manifest.)
 
 Multi-hop chains (client `Resolver` in `src/client/resolver.rs`): the client treats contents as nodes of a
 recipe graph. A source is free if the client holds it (retail or store); otherwise it has to be built

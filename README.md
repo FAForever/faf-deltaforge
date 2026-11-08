@@ -62,7 +62,7 @@ deltaforge-nx push --from work/repo --to s3://bucket/prefix --s3-endpoint https:
 
 # 3. Client side: build the tree for a version from a repository and a local retail install
 deltaforge-nx install --repo <dir | https://host/base | s3://bucket/prefix> \
-    --pubkey keys/root.pub --retail <retail root> --work <work dir> --version 3840 [--cache-mb N] [--s3-endpoint URL]
+    --pubkey keys/root.pub --retail <retail root> --work <work dir> --version 3840 [--cache-mb N] [--keep-trees N] [--s3-endpoint URL]
 
 # 4. Check an installed tree against the legacy FAF files
 deltaforge-nx verify --retail <retail root> --work <work dir> --version 3840
@@ -119,7 +119,9 @@ a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
    it atomically into `<work>/store/<hex>`.
 5. Hard-links `<work>/trees/<version>/<path>` from the store and writes `mounts.json`.
 6. Evicts the least recently used store content that the current version does not need once the store
-   exceeds `--cache-mb` (0 = unlimited).
+   exceeds `--cache-mb` (0 = unlimited). Trees of all but the `--keep-trees` (default 3) most recently
+   installed versions are removed; their files stay in the store, so going back rebuilds the tree
+   without downloads. The last 8 manifests used are kept as bases for manifest deltas and reinstalls.
 
 `<repo>` can be a directory, `http(s)://` (plain GET) or `s3://bucket/prefix`. For S3, give
 `--s3-endpoint` (or `$AWS_ENDPOINT_URL`) and optionally `--s3-region` (or `$AWS_REGION`). URLs are

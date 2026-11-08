@@ -5,8 +5,8 @@
 //! (each step checked against the signed hash); otherwise it fetches the packed manifest, and as a last
 //! resort the plain one. Every fetch is capped at the size the signed index states.
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::codec::zstd_decode;
 use crate::repo::format::{Manifest, MAX_CONTENT};
@@ -14,7 +14,7 @@ use crate::repo::sign::{sha_hex, IndexEntry, IndexPayload};
 use crate::repo::Repo;
 use crate::util::{content_hash, hash_hex, write_atomic};
 
-/// Verified manifests kept for future deltas.
+/// Verified manifests kept for future deltas: the most recently used ones.
 const KEEP: usize = 8;
 
 /// How the manifest was obtained (for the install report).
@@ -38,10 +38,15 @@ fn cache_dir(work: &Path) -> PathBuf {
     work.join("manifests")
 }
 
-/// The held manifest of `v` if it still matches the index entry.
+/// The held manifest of `v` if it still matches the index entry; marks it as used.
 fn held(work: &Path, v: &str, e: &IndexEntry) -> Option<Vec<u8>> {
-    let b = std::fs::read(cache_dir(work).join(format!("{v}.json"))).ok()?;
-    (b.len() as u64 == e.size && sha_hex(&b) == e.sha256).then_some(b)
+    let p = cache_dir(work).join(format!("{v}.json"));
+    let b = std::fs::read(&p).ok()?;
+    let ok = b.len() as u64 == e.size && sha_hex(&b) == e.sha256;
+    if ok {
+        let _ = std::fs::File::options().write(true).open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    }
+    ok.then_some(b)
 }
 
 fn get_blob(repo: &Repo, blob: &str, size: u64) -> Result<Vec<u8>> {
@@ -127,21 +132,58 @@ fn parse(b: &[u8], version: u32) -> Result<Manifest> {
     Ok(m)
 }
 
-/// Keep a verified manifest for later deltas; only the newest [`KEEP`] versions are kept.
+/// Keep a verified manifest for later deltas (and reinstalls).
 fn remember(work: &Path, v: &str, b: &[u8]) -> Result<()> {
     let d = cache_dir(work);
     std::fs::create_dir_all(&d)?;
-    write_atomic(&d.join(format!("{v}.json")), b)?;
-    let mut held: BTreeMap<u32, PathBuf> = BTreeMap::new();
-    for f in std::fs::read_dir(&d)? {
+    let p = d.join(format!("{v}.json"));
+    if std::fs::read(&p).ok().as_deref() != Some(b) {
+        write_atomic(&p, b)?;
+    }
+    std::fs::File::options().write(true).open(&p)?.set_modified(SystemTime::now())?;
+    prune(&d, KEEP)
+}
+
+/// Delete all but the `keep` most recently used manifests (a replay of an old version must not evict
+/// its own manifest just because newer version numbers exist).
+fn prune(dir: &Path, keep: usize) -> Result<()> {
+    let mut held: Vec<(SystemTime, u32, PathBuf)> = vec![];
+    for f in std::fs::read_dir(dir)? {
         let p = f?.path();
         if let Some(n) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse().ok()) {
-            held.insert(n, p);
+            held.push((p.metadata()?.modified()?, n, p));
         }
     }
-    let n = held.len();
-    for (_, p) in held.into_iter().take(n.saturating_sub(KEEP)) {
+    held.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))); // most recent first
+    for (_, _, p) in held.into_iter().skip(keep) {
         std::fs::remove_file(p)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn keeps_the_most_recently_used_not_the_highest() {
+        let d = std::env::temp_dir().join(format!("dfnx-mcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let t0 = SystemTime::now() - Duration::from_secs(100);
+        for (i, v) in [3830, 3838, 3840].iter().enumerate() {
+            let p = d.join(format!("{v}.json"));
+            std::fs::write(&p, b"{}").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t0 + Duration::from_secs(i as u64)).unwrap();
+        }
+        // replay of an old version: used now, so it stays; the least recently used (3830) goes
+        let old = d.join("3700.json");
+        std::fs::write(&old, b"{}").unwrap();
+        prune(&d, 3).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["3700.json", "3838.json", "3840.json"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
