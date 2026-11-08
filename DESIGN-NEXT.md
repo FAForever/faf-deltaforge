@@ -431,6 +431,24 @@ inputs).
 - *Stable from git tags 3715..3719.* Manifests are byte-identical to those published from the shipped
   legacy files. Every version installs and verifies against the legacy files (not the git trees) on
   Steam and GOG. So the shipped parts are exactly the deployment of the tag, for these versions.
+- *All tags* (185 of the 197 shipped versions have a numeric tag; tags fetched Nov 2026). 107 versions
+  equal their tag, apart from the `modules` part. The other 78 fail `verify` against the shipped
+  files on both editions, for known reasons:
+  - *Build stamping* (30 versions, among them every version from 3812 to 3840): the deployment writes
+    `GameType` and the commit hash into `lua/version.lua`, switches off the debug flags in
+    `lua/shared/components/DebugComponent.lua`, and generates the changelog data
+    (`lua/ui/lobby/changelog*`).
+  - *Early layout* (9 versions, 3608..3625): folders that were not yet shipped as these parts.
+  - *Other content* (39): the `.nxt` era 3626..3676, whose shipped zips contain files the tag lacks
+    (e.g. 270 textures and the keymap files at 3626) plus a 0-byte junk entry
+    `factory-panel_brd_ul`, and lobby hotfixes; and a few tags that point at a different commit than
+    the one deployed (3770, 3775: the tag has 11 Mercy effect files the shipped part lacks; 3805, 3811,
+    3836).
+
+  So the shipped files remain the source of truth for the history. A git importer reproduces new
+  releases only if it applies the same build steps (version stamp, debug flags, generated changelog).
+  The CronJob therefore takes the deployment's output as its input, and the git importer serves as a
+  check whose expected differences are exactly those build steps.
 - *Develop from `deploy/fafdevelop`* (every 5th of 27 commits after 3719 plus the tip, as builds
   20001..20006, keep 3, one CI round each: publish, push to a mirror, gc, follower update, verify).
   The mirror stays at 95 MB (about 3,860 blobs) once retention starts. Each gc deletes the 1.6 MB
