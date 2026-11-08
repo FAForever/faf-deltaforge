@@ -2,11 +2,11 @@
 mod common;
 
 use common::World;
-use deltaforge_nx::client::{self, InstallOptions};
-use deltaforge_nx::legacy::release::Release;
-use deltaforge_nx::publish;
-use deltaforge_nx::repo::Repo;
-use deltaforge_nx::verify::verify;
+use faf_deltaforge::client::{self, InstallOptions};
+use faf_deltaforge::legacy::release::Release;
+use faf_deltaforge::publish;
+use faf_deltaforge::repo::Repo;
+use faf_deltaforge::verify::verify;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 

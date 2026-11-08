@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_and_leaves_no_temp() {
-        let d = std::env::temp_dir().join(format!("dfnx-util-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("faf-deltaforge-util-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("f.json");
         write_atomic(&p, b"one").unwrap();

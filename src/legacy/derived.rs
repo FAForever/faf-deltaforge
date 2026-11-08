@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn parses_and_rejects() {
-        let d = std::env::temp_dir().join(format!("dfnx-derived-{}.csv", std::process::id()));
+        let d = std::env::temp_dir().join(format!("faf-deltaforge-derived-{}.csv", std::process::id()));
         std::fs::write(&d, "path,crc,size,class,sources\nunits/a.dds,0000002a,10,new,0|gamedata/units.scd|units/b.dds|9;1|bin/x.dll||3\n").unwrap();
         let m = load(&d).unwrap();
         assert_eq!(m[&("units/a.dds".to_string(), 42, 10)], vec![(0, "gamedata/units.scd".into(), "units/b.dds".into()), (1, "bin/x.dll".into(), String::new())]);

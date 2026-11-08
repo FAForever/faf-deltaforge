@@ -4,12 +4,12 @@ mod common;
 
 use anyhow::Result;
 use common::{World, VERSIONS};
-use deltaforge_nx::client::{self, InstallOptions, InstallReport};
-use deltaforge_nx::publish::{self, push::push};
-use deltaforge_nx::repo::format::{Codec, Manifest, Node, EXE_PATH};
-use deltaforge_nx::repo::{sign, Repo};
-use deltaforge_nx::util::hash_hex;
-use deltaforge_nx::verify::verify;
+use faf_deltaforge::client::{self, InstallOptions, InstallReport};
+use faf_deltaforge::publish::{self, push::push};
+use faf_deltaforge::repo::format::{Codec, Manifest, Node, EXE_PATH};
+use faf_deltaforge::repo::{sign, Repo};
+use faf_deltaforge::util::hash_hex;
+use faf_deltaforge::verify::verify;
 use std::path::{Path, PathBuf};
 
 fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> Result<InstallReport> {
@@ -88,7 +88,7 @@ fn publish_install_verify_both_editions() {
 
 #[test]
 fn manifests_travel_as_deltas() {
-    use deltaforge_nx::client::manifest::Via;
+    use faf_deltaforge::client::manifest::Via;
     let w = World::new("mdelta");
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
@@ -158,7 +158,7 @@ fn manifests_travel_as_deltas() {
 
 #[test]
 fn old_trees_are_pruned_and_rebuilt_from_the_store() {
-    use deltaforge_nx::client::manifest::Via;
+    use faf_deltaforge::client::manifest::Via;
     let w = World::new("trees");
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
@@ -185,7 +185,7 @@ fn old_trees_are_pruned_and_rebuilt_from_the_store() {
 
 #[test]
 fn store_limit_removes_whole_trees_only() {
-    use deltaforge_nx::client::trees::contents_of;
+    use faf_deltaforge::client::trees::contents_of;
     use std::collections::HashSet;
     let w = World::new("limit");
     let local = Repo::Local(w.repo.clone());
@@ -342,7 +342,7 @@ fn client_handles_damage_and_hostile_input() {
     std::fs::write(&blob, vec![0u8; good.len() + 1]).unwrap();
     assert!(err_text(install(&w, &local, &w.steam, &w.work("big"), 100)).contains("larger than"));
     let base = common::http::serve(common::http::static_files(w.repo.clone()));
-    let http = Repo::parse(&base, &deltaforge_nx::repo::transport::Opts::default()).unwrap();
+    let http = Repo::parse(&base, &faf_deltaforge::repo::transport::Opts::default()).unwrap();
     let t = std::time::Instant::now();
     assert!(err_text(install(&w, &http, &w.steam, &w.work("big-http"), 100)).contains("larger than"));
     assert!(t.elapsed().as_secs() < 2, "an oversized body is not retried");
@@ -412,7 +412,7 @@ fn push_and_http_transports() {
     assert_eq!((second.uploaded, second.skipped), (0, first.uploaded));
 
     let base = common::http::serve(common::http::static_files(mirror));
-    let repo = Repo::parse(&base, &deltaforge_nx::repo::transport::Opts::default()).unwrap();
+    let repo = Repo::parse(&base, &faf_deltaforge::repo::transport::Opts::default()).unwrap();
     for (name, retail) in w.editions() {
         let work = w.work(name);
         install(&w, &repo, retail, &work, 100).unwrap();
@@ -456,7 +456,7 @@ fn command_line_end_to_end() {
 }
 
 fn run_cli(args: &[String], expect_ok: bool) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_deltaforge-nx")).args(args).env_remove("DFNX_LEGACY_DIR").env_remove("DFNX_BASELINES").env_remove("DFNX_ROOTS").output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_faf-deltaforge")).args(args).env_remove("FAF_DELTAFORGE_LEGACY_DIR").env_remove("FAF_DELTAFORGE_BASELINES").env_remove("FAF_DELTAFORGE_ROOTS").output().unwrap();
     assert_eq!(out.status.success(), expect_ok, "{args:?}\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 

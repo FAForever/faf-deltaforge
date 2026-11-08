@@ -1,4 +1,4 @@
-# deltaforge-nx
+# faf-deltaforge
 
 Measurement test field (Rust) for the next-generation FAF patching system, successor of
 BiReUS (`~/faf/BiReUS`, Python) and of the never-released Java **Deltaforge**

@@ -17,8 +17,8 @@
 #![allow(dead_code)]
 pub mod http;
 pub mod s3;
-use deltaforge_nx::legacy::Inputs;
-use deltaforge_nx::publish::{GateConfig, PublishConfig, SignConfig};
+use faf_deltaforge::legacy::Inputs;
+use faf_deltaforge::publish::{GateConfig, PublishConfig, SignConfig};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -88,7 +88,7 @@ pub struct World {
 impl World {
     /// A fresh world in its own temp directory (tests run in parallel).
     pub fn new(name: &str) -> World {
-        let root = std::env::temp_dir().join(format!("dfnx-e2e-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("faf-deltaforge-e2e-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (steam, gog, legacy) = (root.join("steam"), root.join("gog"), root.join("legacy"));
 
@@ -153,22 +153,22 @@ impl World {
         ];
         let md5 = |n: &str| {
             use md5::{Digest, Md5};
-            deltaforge_nx::util::hex(&Md5::digest(std::fs::read(legacy.join(n)).unwrap()))
+            faf_deltaforge::util::hex(&Md5::digest(std::fs::read(legacy.join(n)).unwrap()))
         };
         let csv: String = rows.iter().map(|(r, f, v, n)| format!("{r},{f},{v},{n},{},0\n", md5(n))).collect();
         write(&root.join("files.csv"), csv.as_bytes());
 
         // ---- inventories, keys
         let baselines = vec![root.join("steam.jsonl"), root.join("gog.jsonl")];
-        deltaforge_nx::legacy::retail::scan(&steam, &baselines[0]).unwrap();
-        deltaforge_nx::legacy::retail::scan(&gog, &baselines[1]).unwrap();
+        faf_deltaforge::legacy::retail::scan(&steam, &baselines[0]).unwrap();
+        faf_deltaforge::legacy::retail::scan(&gog, &baselines[1]).unwrap();
         let keys = root.join("keys");
-        let sign = deltaforge_nx::repo::sign::keygen;
+        let sign = faf_deltaforge::repo::sign::keygen;
         for k in ["root", "release", "rogue"] {
             sign(&keys.join(k)).unwrap();
         }
         let repo = root.join("repo");
-        deltaforge_nx::repo::sign::delegate(&keys.join("root.key"), &[keys.join("release.pub").display().to_string()], "faf", 365, &repo.join("keys.json")).unwrap();
+        faf_deltaforge::repo::sign::delegate(&keys.join("root.key"), &[keys.join("release.pub").display().to_string()], "faf", 365, &repo.join("keys.json")).unwrap();
 
         let inputs = Inputs { legacy_dir: legacy, files_csv: root.join("files.csv"), logical_csv: root.join("logical.csv"), baselines, roots: vec![steam.clone(), gog.clone()], derived_csv: root.join("derived_sources.csv"), releases: vec![] };
         World { root, inputs, steam, gog, repo, keys }
@@ -188,7 +188,7 @@ impl World {
     }
 
     pub fn root_key(&self) -> ed25519_dalek::VerifyingKey {
-        deltaforge_nx::repo::sign::load_public_key(&self.keys.join("root.pub").display().to_string()).unwrap()
+        faf_deltaforge::repo::sign::load_public_key(&self.keys.join("root.pub").display().to_string()).unwrap()
     }
 
     pub fn work(&self, name: &str) -> PathBuf {

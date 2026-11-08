@@ -2,7 +2,7 @@
 //!
 //! Output: a command's result (its report) goes to stdout; progress and diagnostics go to stderr through
 //! the `log` facade, at `info` by default (`-v` debug, `-vv` trace, `-q` warnings only, `-qq` errors
-//! only). `DFNX_LOG` takes an env_logger filter and overrides the flags, e.g. `DFNX_LOG=gate=debug` for
+//! only). `FAF_DELTAFORGE_LOG` takes an env_logger filter and overrides the flags, e.g. `FAF_DELTAFORGE_LOG=gate=debug` for
 //! every recipe the compliance gate drops. Everything printed has its control characters escaped.
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
@@ -11,30 +11,30 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use deltaforge_nx::legacy::release::Release;
-use deltaforge_nx::legacy::Inputs;
-use deltaforge_nx::publish::{GateConfig, PublishConfig, SignConfig};
-use deltaforge_nx::repo::format::DEFAULT_CHANNEL;
-use deltaforge_nx::repo::{sign, transport, Repo};
-use deltaforge_nx::util::{hex, printable};
-use deltaforge_nx::{analysis, client, legacy, publish, verify};
+use faf_deltaforge::legacy::release::Release;
+use faf_deltaforge::legacy::Inputs;
+use faf_deltaforge::publish::{GateConfig, PublishConfig, SignConfig};
+use faf_deltaforge::repo::format::DEFAULT_CHANNEL;
+use faf_deltaforge::repo::{sign, transport, Repo};
+use faf_deltaforge::util::{hex, printable};
+use faf_deltaforge::{analysis, client, legacy, publish, verify};
 
 /// Inputs shared by most commands. Defaults are the test machine's paths; override with the flags or
 /// the environment variables.
 #[derive(Args, Clone)]
 struct InputArgs {
     /// Directory with the legacy FAF files
-    #[arg(long, env = "DFNX_LEGACY_DIR", default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+    #[arg(long, env = "FAF_DELTAFORGE_LEGACY_DIR", default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
     dir: PathBuf,
     #[arg(long, default_value = "data/updates_faf_files.csv")]
     files_csv: PathBuf,
     #[arg(long, default_value = "data/updates_faf.csv")]
     logical_csv: PathBuf,
     /// Retail inventories (JSONL from scan-retail), one per edition
-    #[arg(long, env = "DFNX_BASELINES", value_delimiter = ',', default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+    #[arg(long, env = "FAF_DELTAFORGE_BASELINES", value_delimiter = ',', default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
     baseline: Vec<PathBuf>,
     /// Retail install roots, same order as --baseline
-    #[arg(long, env = "DFNX_ROOTS", value_delimiter = ',', default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+    #[arg(long, env = "FAF_DELTAFORGE_ROOTS", value_delimiter = ',', default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
     roots: Vec<PathBuf>,
     /// Extra retail sources per derived content (from `compliance`)
     #[arg(long, default_value = "out/derived_sources.csv")]
@@ -116,7 +116,7 @@ impl ReportArgs {
 }
 
 #[derive(Parser)]
-#[command(name = "deltaforge-nx", about = "Next-generation FAF patching: prototype (publish/install/verify) and measurements")]
+#[command(name = "faf-deltaforge", about = "Next-generation FAF patching: prototype (publish/install/verify) and measurements")]
 struct Cli {
     /// More log output (-v debug, -vv trace)
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
@@ -129,7 +129,7 @@ struct Cli {
 }
 
 /// Log lines to stderr: `info` plain, other levels prefixed (`warning: ...`), the target for debug and
-/// trace. Dependencies log at `warn` and above unless `DFNX_LOG` says otherwise.
+/// trace. Dependencies log at `warn` and above unless `FAF_DELTAFORGE_LOG` says otherwise.
 fn init_logging(verbose: u8, quiet: u8) {
     let level = match (verbose, quiet) {
         (0, 0) => "info",
@@ -138,9 +138,9 @@ fn init_logging(verbose: u8, quiet: u8) {
         (_, 1) => "warn",
         _ => "error",
     };
-    let default = format!("warn,deltaforge_nx={level}");
+    let default = format!("warn,faf_deltaforge={level}");
     env_logger::Builder::new()
-        .parse_filters(&std::env::var("DFNX_LOG").unwrap_or(default))
+        .parse_filters(&std::env::var("FAF_DELTAFORGE_LOG").unwrap_or(default))
         .format(|buf, rec| {
             let msg = rec.args().to_string();
             let msg = printable(&msg);

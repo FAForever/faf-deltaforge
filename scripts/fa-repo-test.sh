@@ -32,7 +32,7 @@ KEEP=${KEEP:-3}
 MAX_LEAK=${MAX_LEAK:-131072}
 STEAM=${STEAM:-"$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"}
 GOG=${GOG:-"$HOME/faf/faf-gog"}
-BIN=target/release/deltaforge-nx
+BIN=target/release/faf-deltaforge
 
 cargo build --release --quiet
 rm -rf "$OUT/repo" "$OUT/repo-legacy" "$OUT/mirror" "$OUT/work-"*

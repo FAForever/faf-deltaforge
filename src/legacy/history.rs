@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn rows_resolution_and_classification() {
-        let d = std::env::temp_dir().join(format!("dfnx-history-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("faf-deltaforge-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         // fileId 18 at 3832 twice: the later row (higher id) wins, whatever the line order

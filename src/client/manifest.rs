@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn keeps_the_most_recently_used_not_the_highest() {
-        let d = std::env::temp_dir().join(format!("dfnx-mcache-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("faf-deltaforge-mcache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let t0 = SystemTime::now() - Duration::from_secs(100);

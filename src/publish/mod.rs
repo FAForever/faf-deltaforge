@@ -412,7 +412,7 @@ impl Ctx<'_> {
     fn offer(&self, t: &Target, codec: Codec, sources: Vec<String>, blob: Vec<u8>, dict: &[u8], out: &mut Vec<Recipe>) -> Result<()> {
         if let Some(g) = &self.gate {
             if !g.admit(t, codec, dict)? {
-                // very chatty; enable with DFNX_LOG=gate=debug
+                // very chatty; enable with FAF_DELTAFORGE_LOG=gate=debug
                 log::debug!(target: "gate", "dropped {} codec {codec:?} sources {sources:?} dict {} B hits {}", t.path, dict.len(), t.hits.len());
                 return Ok(()); // over budget: not published
             }

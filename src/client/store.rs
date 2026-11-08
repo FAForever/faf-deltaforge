@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn store_detects_damage_and_evicts_lru() {
-        let w = std::env::temp_dir().join(format!("dfnx-store-{}", std::process::id()));
+        let w = std::env::temp_dir().join(format!("faf-deltaforge-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&w);
         let _lock = WorkLock::acquire(&w).unwrap();
         let s = Store::open(&w).unwrap();

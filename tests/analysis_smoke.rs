@@ -3,7 +3,7 @@
 mod common;
 
 use common::World;
-use deltaforge_nx::analysis;
+use faf_deltaforge::analysis;
 
 #[test]
 fn analyses_run_on_the_synthetic_game() {

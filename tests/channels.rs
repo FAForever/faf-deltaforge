@@ -4,12 +4,12 @@ mod common;
 
 use anyhow::Result;
 use common::World;
-use deltaforge_nx::client::{self, InstallOptions, InstallReport};
-use deltaforge_nx::publish::gc::{gc, GcConfig, GcReport};
-use deltaforge_nx::publish::{self, PublishConfig};
-use deltaforge_nx::repo::{sign, Repo};
-use deltaforge_nx::util::hash_hex;
-use deltaforge_nx::verify::verify;
+use faf_deltaforge::client::{self, InstallOptions, InstallReport};
+use faf_deltaforge::publish::gc::{gc, GcConfig, GcReport};
+use faf_deltaforge::publish::{self, PublishConfig};
+use faf_deltaforge::repo::{sign, Repo};
+use faf_deltaforge::util::hash_hex;
+use faf_deltaforge::verify::verify;
 use std::path::Path;
 
 fn cfg(w: &World, channel: &str, versions: &[u32], keep: usize, key: &str) -> PublishConfig {
@@ -48,8 +48,8 @@ fn channels_share_blobs_and_keys_are_scoped() {
     let stable = publish::publish(&w.inputs, &w.repo, &cfg(&w, "stable", &[100, 101], 0, "release")).unwrap();
     let develop = publish::publish(&w.inputs, &w.repo, &cfg(&w, "develop", &[101, 102], 0, "ci")).unwrap();
     // the same content in both channels is one blob, stored once
-    let manifest = |c: &str, v: u32| -> deltaforge_nx::repo::format::Manifest { serde_json::from_slice(&std::fs::read(w.repo.join(format!("channels/{c}/manifests/{v}.json"))).unwrap()).unwrap() };
-    let blob_of = |m: &deltaforge_nx::repo::format::Manifest, p: &str| m.entries.iter().find(|e| e.path == p).unwrap().recipes.iter().find_map(|r| r.blob.clone()).unwrap();
+    let manifest = |c: &str, v: u32| -> faf_deltaforge::repo::format::Manifest { serde_json::from_slice(&std::fs::read(w.repo.join(format!("channels/{c}/manifests/{v}.json"))).unwrap()).unwrap() };
+    let blob_of = |m: &faf_deltaforge::repo::format::Manifest, p: &str| m.entries.iter().find(|e| e.path == p).unwrap().recipes.iter().find_map(|r| r.blob.clone()).unwrap();
     assert_eq!(blob_of(&manifest("stable", 101), "lua/new.lua"), blob_of(&manifest("develop", 101), "lua/new.lua"));
     assert!(develop.new_blob_bytes < stable.new_blob_bytes, "{} vs {}", develop.new_blob_bytes, stable.new_blob_bytes);
 
@@ -109,7 +109,7 @@ fn retention_and_gc() {
 
     // a foreign object and a stray blob
     std::fs::write(w.repo.join("README.txt"), b"not ours").unwrap();
-    let stray = deltaforge_nx::util::content_hash(b"stray");
+    let stray = faf_deltaforge::util::content_hash(b"stray");
     std::fs::write(w.repo.join("blobs").join(hash_hex(&stray)), b"stray").unwrap();
 
     // dry run: reports, writes nothing
@@ -157,13 +157,13 @@ fn gc_fails_closed() {
     let w = World::new("gc-closed");
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &cfg(&w, "stable", &[100, 101], 0, "release")).unwrap();
-    let stray = deltaforge_nx::util::content_hash(b"stray");
+    let stray = faf_deltaforge::util::content_hash(b"stray");
     let stray_path = w.repo.join("blobs").join(hash_hex(&stray));
     std::fs::write(&stray_path, b"stray").unwrap();
 
     // a referenced blob is missing: reported; --delete refuses and deletes nothing
     let idx = sign::read_index(&w.repo, "stable").unwrap();
-    let m: deltaforge_nx::repo::format::Manifest = serde_json::from_slice(&std::fs::read(w.repo.join("channels/stable/manifests/101.json")).unwrap()).unwrap();
+    let m: faf_deltaforge::repo::format::Manifest = serde_json::from_slice(&std::fs::read(w.repo.join("channels/stable/manifests/101.json")).unwrap()).unwrap();
     let blob = m.entries.iter().flat_map(|e| &e.recipes).find_map(|r| r.blob.clone()).unwrap();
     let bp = w.repo.join("blobs").join(hash_hex(&blob));
     let good = std::fs::read(&bp).unwrap();

@@ -6,7 +6,7 @@
 #   VERSIONS=3608,3700,3840 scripts/e2e-real.sh
 #   FRESH=1 scripts/e2e-real.sh              # also a fresh install of the last version (long chains)
 #
-# Paths: DFNX_LEGACY_DIR, DFNX_BASELINES, DFNX_ROOTS (comma separated) override the CLI defaults;
+# Paths: FAF_DELTAFORGE_LEGACY_DIR, FAF_DELTAFORGE_BASELINES, FAF_DELTAFORGE_ROOTS (comma separated) override the CLI defaults;
 # MAX_LEAK: overlay leak budget (default 128 KiB, as in the full-history runs; 64 KiB fails one Steam
 # texture, see DESIGN-NEXT.md). STEAM / GOG name the retail roots to install against. Output goes to $OUT (default work/e2e-real).
 set -euo pipefail
@@ -15,7 +15,7 @@ VERSIONS=${VERSIONS:-3830,3832,3840}
 OUT=${OUT:-work/e2e-real}
 STEAM=${STEAM:-"$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"}
 GOG=${GOG:-"$HOME/faf/faf-gog"}
-BIN=target/release/deltaforge-nx
+BIN=target/release/faf-deltaforge
 
 cargo build --release --quiet
 rm -rf "$OUT/repo" "$OUT/work-"*

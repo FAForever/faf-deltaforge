@@ -4,11 +4,11 @@ mod common;
 
 use common::s3::MockS3;
 use common::World;
-use deltaforge_nx::client::{self, InstallOptions};
-use deltaforge_nx::publish::{self, push::push};
-use deltaforge_nx::repo::transport::{Credentials, Opts, S3Credentials};
-use deltaforge_nx::repo::Repo;
-use deltaforge_nx::verify::verify;
+use faf_deltaforge::client::{self, InstallOptions};
+use faf_deltaforge::publish::{self, push::push};
+use faf_deltaforge::repo::transport::{Credentials, Opts, S3Credentials};
+use faf_deltaforge::repo::Repo;
+use faf_deltaforge::verify::verify;
 use std::sync::atomic::Ordering::SeqCst;
 
 const REGION: &str = "eu-test";
@@ -87,7 +87,7 @@ fn missing_objects_are_reported_not_retried() {
 
 #[test]
 fn gc_through_s3_with_paged_listing() {
-    use deltaforge_nx::publish::gc::{gc, GcConfig};
+    use faf_deltaforge::publish::gc::{gc, GcConfig};
     let w = World::new("s3-gc");
     let mut c = w.publish_config(&[100, 101]);
     (c.channel, c.keep) = ("develop".into(), 2);

@@ -1,4 +1,4 @@
-# deltaforge-nx
+# faf-deltaforge
 
 Measurement test field and working prototype for the next-generation FAF patching system
 (successor of BiReUS and of the never-released Java Deltaforge).
@@ -27,7 +27,7 @@ anchors (see DESIGN-NEXT.md 4.12). Counsel should confirm it before release.
 ## Build
 
 ```
-cargo build --release          # binary: target/release/deltaforge-nx
+cargo build --release          # binary: target/release/faf-deltaforge
 cargo test --release           # unit + end-to-end tests on a synthetic game (see Tests)
 ```
 
@@ -35,8 +35,8 @@ Needs a current Rust toolchain (tested with cargo 1.99).
 
 **Output.** A command's result (its report) goes to stdout, progress and diagnostics to stderr. The
 log level is `info` by default; `-v` adds debug output, `-vv` trace, `-q` shows only warnings, `-qq`
-only errors. `DFNX_LOG` takes an env_logger filter and overrides the flags, e.g.
-`DFNX_LOG=gate=debug` lists every recipe the compliance gate drops (very chatty).
+only errors. `FAF_DELTAFORGE_LOG` takes an env_logger filter and overrides the flags, e.g.
+`FAF_DELTAFORGE_LOG=gate=debug` lists every recipe the compliance gate drops (very chatty).
 
 ## Inputs (all local, none are in the repo)
 
@@ -63,55 +63,55 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"
 STEAM="$HOME/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance"
 GOG="$HOME/faf/faf-gog"
-export DFNX_LEGACY_DIR="$HOME/faf/legacy-featured-mod-files/updates_faf_files"
-export DFNX_BASELINES=out/steam.jsonl,out/gog.jsonl   # same order as DFNX_ROOTS
-export DFNX_ROOTS="$STEAM,$GOG"
+export FAF_DELTAFORGE_LEGACY_DIR="$HOME/faf/legacy-featured-mod-files/updates_faf_files"
+export FAF_DELTAFORGE_BASELINES=out/steam.jsonl,out/gog.jsonl   # same order as FAF_DELTAFORGE_ROOTS
+export FAF_DELTAFORGE_ROOTS="$STEAM,$GOG"
 
 # 1. Inventories of the retail editions the repository supports (committed in out/; redo if they
 #    change or you add an edition). About 2 s each.
-deltaforge-nx scan-retail "$STEAM" -o out/steam.jsonl
-deltaforge-nx scan-retail "$GOG" -o out/gog.jsonl
+faf-deltaforge scan-retail "$STEAM" -o out/steam.jsonl
+faf-deltaforge scan-retail "$GOG" -o out/gog.jsonl
 
 # 2. Check the legacy files against the MD5s in the version table (reads all 49 GB; the 3832 lesson:
 #    the tables themselves can be wrong, see DESIGN-NEXT.md 4.13)
-deltaforge-nx scan-faf
+faf-deltaforge scan-faf
 
 # 3. Find retail content inside FAF files: writes out/derived_sources.csv, which publish uses as
 #    extra patch sources. Without it publish uses same-path sources only and more recipes fail the gate.
-deltaforge-nx compliance
+faf-deltaforge compliance
 
 # 4. Keys, once. The root key signs only keys.json: keep root.key offline. Release keys sign the
 #    channel indexes and live with the publisher; a CI key may be limited to develop.
-deltaforge-nx keygen --out keys/root          # writes keys/root.key + keys/root.pub
-deltaforge-nx keygen --out keys/release
-deltaforge-nx keygen --out keys/ci
-deltaforge-nx delegate --root-key keys/root.key --out work/repo/keys.json \
+faf-deltaforge keygen --out keys/root          # writes keys/root.key + keys/root.pub
+faf-deltaforge keygen --out keys/release
+faf-deltaforge keygen --out keys/ci
+faf-deltaforge delegate --root-key keys/root.key --out work/repo/keys.json \
     --release-pub keys/release.pub --release-pub keys/ci.pub=develop
 
 # 5. Publish into the stable channel (the default). One run with all versions: the exe chain then
 #    has a single retail anchor. 197 versions with rows, 3608..3840:
 VERSIONS=$(cut -d, -f3 data/updates_faf_files.csv | awk '$1 >= 3608' | sort -nu | paste -sd,)
-deltaforge-nx publish --repo work/repo --versions "$VERSIONS" --sign-key keys/release.key \
+faf-deltaforge publish --repo work/repo --versions "$VERSIONS" --sign-key keys/release.key \
     --max-leak 131072 --leak-report out/leak_gate.csv
 #    Fails if the compliance gate leaves an edition without a usable recipe; the report names them.
 
 # 6. Optional: upload to an S3-compatible bucket (blobs first, channel indexes last; never deletes)
 export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
-deltaforge-nx push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
+faf-deltaforge push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
 #    ... or serve the directory over HTTP for a test:
 python3 -m http.server -d work/repo 8080 &
 
 # 7. Client: install a version against a local retail install. --repo is a directory, an
 #    http(s) URL or s3://bucket/prefix; only keys/root.pub has to ship with the client.
 #    --channel defaults to stable, --version to the channel's newest.
-deltaforge-nx install --repo http://localhost:8080 --pubkey keys/root.pub \
+faf-deltaforge install --repo http://localhost:8080 --pubkey keys/root.pub \
     --retail "$STEAM" --work work/client-steam --version 3840
 #    -> work/client-steam/trees/stable/3840/ (overlay files) + mounts.json (what to mount, in order)
-deltaforge-nx install --repo http://localhost:8080 --pubkey keys/root.pub \
+faf-deltaforge install --repo http://localhost:8080 --pubkey keys/root.pub \
     --retail "$STEAM" --work work/client-steam --version 3838   # a replay: reuses the store, downloads only what differs
 
 # 8. Development check: the installed tree equals the files the engine sees with the legacy zips
-deltaforge-nx verify --retail "$STEAM" --work work/client-steam --version 3840
+faf-deltaforge verify --retail "$STEAM" --work work/client-steam --version 3840
 ```
 
 **Later releases.** Publish into the same `--repo` with the full version list plus the new versions:
@@ -128,17 +128,17 @@ with stable, so content both channels have is stored and downloaded once.
 
 ```sh
 # each CI run: the retained window of builds in one run (until the release importer exists)
-deltaforge-nx publish --repo work/repo --channel develop --keep 10 --versions "$WINDOW" \
+faf-deltaforge publish --repo work/repo --channel develop --keep 10 --versions "$WINDOW" \
     --sign-key keys/ci.key --index-valid-days 7
-deltaforge-nx push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
+faf-deltaforge push --from work/repo --to s3://bucket/faf --s3-endpoint https://s3.example.org
 
 # garbage collection, in the same job (never concurrently with publish or push)
-deltaforge-nx gc --repo s3://bucket/faf --s3-endpoint https://s3.example.org            # dry run
-deltaforge-nx gc --repo s3://bucket/faf --s3-endpoint https://s3.example.org --delete   # after 24 h grace
-deltaforge-nx gc --repo work/repo --delete                                               # publisher copy too
+faf-deltaforge gc --repo s3://bucket/faf --s3-endpoint https://s3.example.org            # dry run
+faf-deltaforge gc --repo s3://bucket/faf --s3-endpoint https://s3.example.org --delete   # after 24 h grace
+faf-deltaforge gc --repo work/repo --delete                                               # publisher copy too
 
 # player
-deltaforge-nx install --repo https://cdn.example/faf --pubkey keys/root.pub --retail "$STEAM" \
+faf-deltaforge install --repo https://cdn.example/faf --pubkey keys/root.pub --retail "$STEAM" \
     --work work/client-steam --channel develop
 ```
 

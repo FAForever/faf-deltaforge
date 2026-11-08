@@ -1,6 +1,6 @@
 # Architecture
 
-How deltaforge-nx is built: components, data flow, the repository format between server and client,
+How faf-deltaforge is built: components, data flow, the repository format between server and client,
 the trust model, the client's local state, and the rules the code keeps. For *why* (requirements,
 alternatives, measurements) read [`DESIGN-NEXT.md`](DESIGN-NEXT.md); for *how to run it* read
 [`README.md`](README.md).

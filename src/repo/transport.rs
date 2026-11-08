@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn local_list_and_delete() {
-        let d = std::env::temp_dir().join(format!("dfnx-list-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("faf-deltaforge-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let r = Repo::Local(d.clone());
         assert!(r.list("").unwrap().is_empty(), "missing directory: empty");

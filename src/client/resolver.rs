@@ -172,7 +172,7 @@ mod tests {
         let retail = RetailIndex::new(vec![Entry { file: "r.bin".into(), entry: None, size: 1, crc32: None, hash: r.clone() }]);
         let nx = node("x", &x, vec![(vec![y.clone()], 1), (vec![r.clone()], 100)]);
         let ny = node("y", &y, vec![(vec![x.clone()], 1)]);
-        let w = std::env::temp_dir().join(format!("dfnx-resolver-{}", std::process::id()));
+        let w = std::env::temp_dir().join(format!("faf-deltaforge-resolver-{}", std::process::id()));
         let store = Store::open(&w).unwrap();
         let repo = Repo::Local(PathBuf::from("/nonexistent"));
         let stats = Stats::default();

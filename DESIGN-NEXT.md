@@ -1,4 +1,4 @@
-# Deltaforge-NX — Design Notes & Test Plan
+# FAF Deltaforge — Design Notes & Test Plan
 
 Outcome of a design discussion (2026-11-03) on replacing BiReUS with a faster, more robust
 patching system for FAForever. This document is meant to be self-contained: it is the
