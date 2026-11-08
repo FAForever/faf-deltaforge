@@ -168,8 +168,8 @@ enum Cmd {
         work: PathBuf,
         #[arg(long)]
         version: u32,
-        /// Content store limit in MB (0 = unlimited); least recently used content that neither the
-        /// current version nor a kept tree uses is evicted
+        /// Content store limit in MB (0 = unlimited): contents no kept tree references are evicted (least
+        /// recently used first); if still over, the oldest trees (never the current one) are removed
         #[arg(long, default_value_t = 3072)]
         cache_mb: u64,
         /// Keep the trees of this many most recently installed versions (0 = all); pruned trees are
@@ -351,7 +351,7 @@ fn main() -> Result<()> {
                 (Some(_), true) => bail!("--pubkey and --insecure exclude each other"),
                 (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
             };
-            let o = client::InstallOptions { retail_root: &retail, work: &work, version, cache_mb, rescan, keep_trees, root_key: root_key.as_ref() };
+            let o = client::InstallOptions { retail_root: &retail, work: &work, version, cache_limit: cache_mb.saturating_mul(1 << 20), rescan, keep_trees, root_key: root_key.as_ref() };
             client::install(&s3.repo(&repo)?, &o).map(drop)
         }
         Cmd::Verify { inp, retail, work, version } => {

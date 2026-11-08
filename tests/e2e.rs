@@ -13,12 +13,8 @@ use deltaforge_nx::verify::verify;
 use std::path::{Path, PathBuf};
 
 fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> Result<InstallReport> {
-    install_with(w, repo, retail, work, version, 0)
-}
-
-fn install_with(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32, cache_mb: u64) -> Result<InstallReport> {
     let key = w.root_key();
-    client::install(repo, &InstallOptions { retail_root: retail, work, version, cache_mb, rescan: false, keep_trees: 0, root_key: Some(&key) })
+    client::install(repo, &InstallOptions { retail_root: retail, work, version, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&key) })
 }
 
 fn assert_verified(w: &World, retail: &Path, work: &Path, version: u32) {
@@ -162,7 +158,7 @@ fn old_trees_are_pruned_and_rebuilt_from_the_store() {
     let local = Repo::Local(w.repo.clone());
     publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
     let (work, key) = (w.work("a"), w.root_key());
-    let inst = |v: u32| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, version: v, cache_mb: 0, rescan: false, keep_trees: 2, root_key: Some(&key) }).unwrap();
+    let inst = |v: u32| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, version: v, cache_limit: 0, rescan: false, keep_trees: 2, root_key: Some(&key) }).unwrap();
     let trees = || -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(work.join("trees")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
@@ -180,6 +176,73 @@ fn old_trees_are_pruned_and_rebuilt_from_the_store() {
     // reinstalling the current version keeps it (it is never pruned)
     assert!(inst(100).trees_pruned.is_empty());
     assert_eq!(trees(), ["100", "102"]);
+}
+
+#[test]
+fn store_limit_removes_whole_trees_only() {
+    use deltaforge_nx::client::trees::contents_of;
+    use std::collections::HashSet;
+    let w = World::new("limit");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    let (work, key) = (w.work("a"), w.root_key());
+    let inst = |v: u32, cache_limit: u64, keep_trees: usize| client::install(&local, &InstallOptions { retail_root: &w.steam, work: &work, version: v, cache_limit, rescan: false, keep_trees, root_key: Some(&key) }).unwrap();
+    let size = |h: &String| std::fs::metadata(work.join("store").join(hash_hex(h))).unwrap().len();
+    let sum = |s: &HashSet<String>| s.iter().map(size).sum::<u64>();
+    let trees = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(work.join("trees")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let intact = |v: u32| contents_of(&work, v).unwrap().iter().all(|h| work.join("store").join(hash_hex(h)).exists());
+
+    for v in VERSIONS {
+        inst(v, 0, 0);
+    }
+    let (c100, c101, c102) = (contents_of(&work, 100).unwrap(), contents_of(&work, 101).unwrap(), contents_of(&work, 102).unwrap());
+    let all: HashSet<String> = c100.iter().chain(&c101).chain(&c102).cloned().collect();
+    let newer: HashSet<String> = c101.union(&c102).cloned().collect();
+    let (total, total_newer, total_102) = (sum(&all), sum(&newer), sum(&c102));
+
+    // just below the total: the oldest tree goes as a whole; then only as much of what it alone used is
+    // evicted as the limit requires (the rest stays cached)
+    let r = inst(102, total - 1, 0);
+    assert_eq!(r.trees_pruned, [100]);
+    assert!(r.evicted.0 >= 1 && r.store_bytes < total && r.store_bytes >= total_newer, "{r:?}");
+    assert_eq!(trees(), ["101", "102"]);
+    assert!(intact(101) && intact(102), "every remaining tree's contents stay in the store");
+
+    // only the current version fits: every other tree goes, the current one stays complete
+    let r = inst(102, total_102, 0);
+    assert_eq!((r.trees_pruned.clone(), r.store_bytes), (vec![101], total_102));
+    assert_eq!(trees(), ["102"]);
+    assert_verified(&w, &w.steam, &work, 102);
+
+    // below what the current version needs: nothing of it is evicted (the limit is exceeded instead)
+    let r = inst(102, 1, 0);
+    assert_eq!((r.evicted.0, r.store_bytes), (0, total_102));
+    assert_verified(&w, &w.steam, &work, 102);
+
+    // a tree of plain copies (no hard links: other filesystems) keeps its contents referenced
+    inst(100, 0, 0);
+    inst(101, 0, 0);
+    for e in walkdir::WalkDir::new(work.join("trees/101")).into_iter().map(|e| e.unwrap()).filter(|e| e.file_type().is_file() && e.file_name() != "mounts.json") {
+        let b = std::fs::read(e.path()).unwrap();
+        std::fs::remove_file(e.path()).unwrap();
+        std::fs::write(e.path(), b).unwrap();
+    }
+    let r = inst(102, total_newer, 2);
+    assert_eq!(r.trees_pruned, [100]);
+    assert!(intact(101), "copied tree 101 still has its contents in the store");
+    assert_eq!(inst(101, 0, 0).downloaded, 0);
+
+    // incomplete trees (no mounts.json) and leftovers of failed removals are cleaned up
+    std::fs::create_dir_all(work.join("trees/99/lua")).unwrap();
+    std::fs::write(work.join("trees/99/lua/x.lua"), b"x").unwrap();
+    std::fs::create_dir_all(work.join("trees/.del-98-1-1")).unwrap();
+    let r = inst(102, 0, 0);
+    assert_eq!(r.trees_pruned, [99]);
+    assert_eq!(trees(), ["101", "102"]);
 }
 
 #[test]
@@ -227,7 +290,7 @@ fn signature_attacks_are_rejected() {
 
     // a client that trusts another root
     let other = sign::load_public_key(&w.keys.join("rogue.pub").display().to_string()).unwrap();
-    let o = InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_mb: 0, rescan: false, keep_trees: 0, root_key: Some(&other) };
+    let o = InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_limit: 0, rescan: false, keep_trees: 0, root_key: Some(&other) };
     assert!(err_text(client::install(&local, &o)).contains("not signed by the trusted root key"));
 
     // an expired index
@@ -270,16 +333,6 @@ fn client_handles_damage_and_hostile_input() {
     install(&w, &local, &w.steam, &work, 101).unwrap();
     assert_verified(&w, &w.steam, &work, 101);
 
-    // the cache limit evicts nothing a kept tree still links (tree 100 is kept: 0 = keep all) ...
-    let key = w.root_key();
-    let o = |keep_trees| InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_mb: 1, rescan: false, keep_trees, root_key: Some(&key) };
-    assert_eq!(client::install(&local, &o(0)).unwrap().evicted.0, 0);
-    // ... and evicts the contents only version 100 used once its tree is pruned
-    let r = client::install(&local, &o(1)).unwrap();
-    assert_eq!(r.trees_pruned, [100]);
-    assert!(r.evicted.0 >= 2, "a.lua and the exe of 100: {r:?}");
-    assert_verified(&w, &w.steam, &work, 101);
-
     // retail changed after it was indexed
     let copy = w.root.join("steam-copy");
     copy_dir(&w.steam, &copy);
@@ -295,7 +348,7 @@ fn client_handles_damage_and_hostile_input() {
     let mut m = manifest(&w, 100);
     m.entries[0].path = "../../../escaped.txt".into();
     std::fs::write(evil.join("manifests/100.json"), serde_json::to_vec(&m).unwrap()).unwrap();
-    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), version: 100, cache_mb: 0, rescan: false, keep_trees: 0, root_key: None };
+    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), version: 100, cache_limit: 0, rescan: false, keep_trees: 0, root_key: None };
     assert!(err_text(client::install(&Repo::Local(evil), &o)).contains("bad entry path"));
     assert!(!w.root.join("escaped.txt").exists());
 }

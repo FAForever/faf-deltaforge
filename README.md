@@ -117,12 +117,15 @@ a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
    recipe is usable it stops with "verify your game files".
 4. Downloads the blob, checks its SHA-256, applies the recipe, checks the result's SHA-256 and writes
    it atomically into `<work>/store/<hex>`.
-5. Hard-links `<work>/trees/<version>/<path>` from the store and writes `mounts.json`.
-6. Evicts the least recently used store content that the current version does not need once the store
-   exceeds `--cache-mb` (default 3072 = 3 GB, 0 = unlimited; one version's store is ~1.7 GB, the full
-   history ~5 GB). Contents a kept tree still links are never evicted (that would free no space). Trees of all but the `--keep-trees` (default 3) most recently
-   installed versions are removed; their files stay in the store, so going back rebuilds the tree
-   without downloads. The last 8 manifests used are kept as bases for manifest deltas and reinstalls.
+5. Hard-links (or copies) `<work>/trees/<version>/<path>` from the store and writes `mounts.json` last:
+   the retail archives to mount, and the content hashes the tree uses (its references; a tree without
+   it is incomplete and removed).
+6. Cleans up: keeps the trees of the `--keep-trees` (default 3) most recently installed versions, then
+   evicts store contents no remaining tree references, least recently used first, down to `--cache-mb`
+   (default 3072, 0 = unlimited). If that is not enough, it removes the oldest trees (never the
+   current one) and evicts again. Trees are removed whole and a store file only when no tree
+   references it, so a tree never points at content the client no longer tracks; a removed version
+   is rebuilt from whatever is still in the store. Same on every platform, with or without hard links.
 
 `<repo>` can be a directory, `http(s)://` (plain GET) or `s3://bucket/prefix`. For S3, give
 `--s3-endpoint` (or `$AWS_ENDPOINT_URL`) and optionally `--s3-region` (or `$AWS_REGION`). URLs are

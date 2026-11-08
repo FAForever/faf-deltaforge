@@ -320,8 +320,11 @@ hashes, fills a content store and hard-links a tree per version (`trees/V/`, `mo
 It never modifies retail and never falls back to a full download of derived content (error:
 "verify your game files"). Cache: least recently used store content that the current version does
 not use is evicted above `--cache-mb` (default 3 GB since the review; one version needs ~1.7 GB, the
-full history ~5 GB; contents still hard-linked from a kept tree are skipped, evicting them would
-free no disk space). `verify` rebuilds the engine-visible file set straight from
+full history ~5 GB). Clean-up (`src/client/trees.rs`): each tree's `mounts.json`, written last, lists
+the content hashes it uses, so references are explicit (no reliance on hard-link counts, works on
+Windows and with copies). Store contents no remaining tree references are evicted first; if the store
+is still over the limit, whole trees are removed, oldest first and never the current one. A tree is
+renamed away before deletion, so a tree the game holds open stays complete with its references. `verify` rebuilds the engine-visible file set straight from
 the legacy zips and compares every path's hash, plus the exe.
 
 Results (`out/proto_*.txt`; Steam and GOG installs, versions 3689..3840): every checked version
