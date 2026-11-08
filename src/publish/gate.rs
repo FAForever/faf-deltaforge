@@ -72,7 +72,7 @@ impl Gate {
             return Ok(None);
         }
         check_mdiv(cfg.mdiv)?;
-        eprintln!("building retail window index for the compliance gate (1/{}) ...", cfg.mdiv);
+        log::info!("building retail window index for the compliance gate (1/{}) ...", cfg.mdiv);
         let index = leak::build_index(&inp.baselines, &inp.roots, cfg.mdiv)?;
         Ok(Some(Gate { cfg: cfg.clone(), index, mask: cfg.mdiv - 1, log: Mutex::new(vec![]) }))
     }
@@ -154,10 +154,10 @@ impl Gate {
             format!("{} recipes with leak > 0, {} >= 1 KB, {} >= 64 KB, max {max} B, total {:.2} MB", v.len(), v.iter().filter(|l| l.leak >= 1024).count(), v.iter().filter(|l| l.leak >= 65536).count(), mb(total))
         };
         let dropped = log.iter().filter(|l| l.leak > l.budget).count();
-        println!("compliance gate (1/{} sampling, lower bound): overlay budget {} B, exe budget {} B", self.cfg.mdiv, self.cfg.max_leak, self.cfg.max_leak_exe);
-        println!("  overlay: {}", stat(false));
-        println!("  exe:     {}", stat(true));
-        println!("  recipes over budget (dropped): {dropped}, report {}", self.cfg.report.display());
+        log::info!("compliance gate (1/{} sampling, lower bound): overlay budget {} B, exe budget {} B", self.cfg.mdiv, self.cfg.max_leak, self.cfg.max_leak_exe);
+        log::info!("  overlay: {}", stat(false));
+        log::info!("  exe:     {}", stat(true));
+        log::info!("  recipes over budget (dropped): {dropped}, report {}", self.cfg.report.display());
         Ok(dropped)
     }
 }

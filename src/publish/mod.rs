@@ -68,6 +68,10 @@ pub struct PublishConfig {
 
 #[derive(Debug)]
 pub struct PublishReport {
+    pub repo: PathBuf,
+    pub channel: String,
+    /// retention setting of the run (0 = keep all)
+    pub keep: usize,
     /// versions whose manifest this run wrote (new ones; changed ones only with `rewrite`)
     pub written: Vec<u32>,
     /// published versions whose manifest this run would have changed but kept (without `rewrite`)
@@ -80,6 +84,19 @@ pub struct PublishReport {
     pub recipes_dropped: usize,
     /// (path, hash, edition) left without a standalone recipe (only with `allow_violations`)
     pub uncovered: Vec<String>,
+}
+
+impl std::fmt::Display for PublishReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+        if !self.kept.is_empty() {
+            writeln!(f, "kept the published manifests of {} (this run would change them; --rewrite replaces them)", list(&self.kept))?;
+        }
+        if !self.retired.is_empty() {
+            writeln!(f, "retention (keep {}): dropped {} from channel '{}'; run gc to remove what only they used", self.keep, list(&self.retired), self.channel)?;
+        }
+        write!(f, "repository {} channel '{}': {} versions written ({} listed), {:.1} MB of new blobs", self.repo.display(), self.channel, self.written.len(), self.listed, mb(self.new_blob_bytes))
+    }
 }
 
 /// Where the bytes of a content are in the legacy files.
@@ -175,7 +192,7 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
     let plans = ctx.plan_versions(&versions)?;
     let hashes = ctx.hash_contents(&plans)?;
     let (entries, jobs) = ctx.make_jobs(&plans, &hashes, cfg.exe_anchor_every)?;
-    eprintln!("{} versions, {} distinct (path, content) jobs", plans.len(), jobs.len());
+    log::info!("{} versions, {} distinct (path, content) jobs", plans.len(), jobs.len());
 
     let done = AtomicUsize::new(0);
     let table: RecipeTable = jobs
@@ -184,7 +201,7 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
             let r = ctx.recipes(j).with_context(|| format!("{} {}", j.path, j.hash))?;
             let n = done.fetch_add(1, Relaxed) + 1;
             if n.is_multiple_of(2000) {
-                eprintln!("  {n}/{} jobs", jobs.len());
+                log::info!("{n}/{} jobs", jobs.len());
             }
             Ok(((j.path.clone(), j.hash.clone()), r))
         })
@@ -198,9 +215,9 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
     };
     let uncovered = uncovered(&ctx.retail, &jobs, &table);
     if !uncovered.is_empty() {
-        println!("  {} (content, edition) pairs left without a standalone recipe, e.g.:", uncovered.len());
+        log::warn!("{} (content, edition) pairs left without a standalone recipe, e.g.:", uncovered.len());
         for u in uncovered.iter().take(10) {
-            println!("    {u}");
+            log::warn!("  {u}");
         }
         if !cfg.gate.allow_violations {
             bail!("compliance gate failed: {recipes_dropped} recipes over budget leave {} (content, edition) pairs unservable; adjust --max-leak / --max-leak-exe, fix the derived sources, or pass --allow-leak-violations", uncovered.len());
@@ -228,22 +245,15 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
             _ => {}
         }
         write_atomic(&mp, &bytes)?;
-        println!("{} {v}: {} entries, mounted retail {}", cfg.channel, m.entries.len(), m.mounted_retail.len());
+        log::info!("{} {v}: {} entries, mounted retail {}", cfg.channel, m.entries.len(), m.mounted_retail.len());
         written.push(*v);
-    }
-    if !kept.is_empty() {
-        println!("kept the published manifests of {} (this run would change them; --rewrite replaces them)", kept.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
     }
     for v in &retire {
         std::fs::remove_file(mdir.join(format!("{v}.json")))?;
     }
-    if !retire.is_empty() {
-        println!("retention (keep {}): dropped {} from channel '{}'; run gc to remove what only they used", cfg.keep, retire.iter().map(u32::to_string).collect::<Vec<_>>().join(", "), cfg.channel);
-    }
     let listed = index::write_index(repo, &cfg.channel, &ctx.blobs, signer.as_ref(), &cfg.sign)?;
     let new_blob_bytes = ctx.blobs.new_bytes.load(Relaxed);
-    println!("repository {} channel '{}': {} versions written ({listed} listed), {:.1} MB of new blobs", repo.display(), cfg.channel, written.len(), mb(new_blob_bytes));
-    Ok(PublishReport { written, kept, listed, retired: retire, new_blob_bytes, recipes_dropped, uncovered })
+    Ok(PublishReport { repo: repo.to_path_buf(), channel: cfg.channel.clone(), keep: cfg.keep, written, kept, listed, retired: retire, new_blob_bytes, recipes_dropped, uncovered })
 }
 
 /// Versions of the channel that retention drops: all but the `keep` newest of the published ones plus
@@ -310,7 +320,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        eprintln!("hashing {} distinct contents ...", per_part.values().map(|m| m.len()).sum::<usize>());
+        log::info!("hashing {} distinct contents ...", per_part.values().map(|m| m.len()).sum::<usize>());
         let hashed: Vec<Vec<((u32, u64), String)>> = per_part
             .par_iter()
             .map(|(ri, items)| -> Result<Vec<_>> {
@@ -402,9 +412,8 @@ impl Ctx<'_> {
     fn offer(&self, t: &Target, codec: Codec, sources: Vec<String>, blob: Vec<u8>, dict: &[u8], out: &mut Vec<Recipe>) -> Result<()> {
         if let Some(g) = &self.gate {
             if !g.admit(t, codec, dict)? {
-                if std::env::var("GATE_DEBUG").is_ok() {
-                    eprintln!("GATE {} codec {codec:?} sources {sources:?} dict {} B hits {}", t.path, dict.len(), t.hits.len());
-                }
+                // very chatty; enable with DFNX_LOG=gate=debug
+                log::debug!(target: "gate", "dropped {} codec {codec:?} sources {sources:?} dict {} B hits {}", t.path, dict.len(), t.hits.len());
                 return Ok(()); // over budget: not published
             }
         }

@@ -1,13 +1,22 @@
-//! Command line. Only argument parsing and dispatch; the work is in the library (`src/lib.rs`).
+//! Command line. Only argument parsing, dispatch and output; the work is in the library (`src/lib.rs`).
+//!
+//! Output: a command's result (its report) goes to stdout; progress and diagnostics go to stderr through
+//! the `log` facade, at `info` by default (`-v` debug, `-vv` trace, `-q` warnings only, `-qq` errors
+//! only). `DFNX_LOG` takes an env_logger filter and overrides the flags, e.g. `DFNX_LOG=gate=debug` for
+//! every recipe the compliance gate drops. Everything printed has its control characters escaped.
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
+use std::fmt::Display;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use deltaforge_nx::legacy::release::Release;
 use deltaforge_nx::legacy::Inputs;
 use deltaforge_nx::publish::{GateConfig, PublishConfig, SignConfig};
 use deltaforge_nx::repo::format::DEFAULT_CHANNEL;
 use deltaforge_nx::repo::{sign, transport, Repo};
+use deltaforge_nx::util::{hex, printable};
 use deltaforge_nx::{analysis, client, legacy, publish, verify};
 
 /// Inputs shared by most commands. Defaults are the test machine's paths; override with the flags or
@@ -109,8 +118,45 @@ impl ReportArgs {
 #[derive(Parser)]
 #[command(name = "deltaforge-nx", about = "Next-generation FAF patching: prototype (publish/install/verify) and measurements")]
 struct Cli {
+    /// More log output (-v debug, -vv trace)
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    /// Less log output (-q warnings only, -qq errors only)
+    #[arg(short, long, global = true, action = clap::ArgAction::Count, conflicts_with = "verbose")]
+    quiet: u8,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Log lines to stderr: `info` plain, other levels prefixed (`warning: ...`), the target for debug and
+/// trace. Dependencies log at `warn` and above unless `DFNX_LOG` says otherwise.
+fn init_logging(verbose: u8, quiet: u8) {
+    let level = match (verbose, quiet) {
+        (0, 0) => "info",
+        (1, _) => "debug",
+        (v, _) if v >= 2 => "trace",
+        (_, 1) => "warn",
+        _ => "error",
+    };
+    let default = format!("warn,deltaforge_nx={level}");
+    env_logger::Builder::new()
+        .parse_filters(&std::env::var("DFNX_LOG").unwrap_or(default))
+        .format(|buf, rec| {
+            let msg = rec.args().to_string();
+            let msg = printable(&msg);
+            match rec.level() {
+                log::Level::Info => writeln!(buf, "{msg}"),
+                log::Level::Warn => writeln!(buf, "warning: {msg}"),
+                log::Level::Error => writeln!(buf, "error: {msg}"),
+                l => writeln!(buf, "{}: [{}] {msg}", l.as_str().to_lowercase(), rec.target()),
+            }
+        })
+        .init();
+}
+
+/// A command's result on stdout.
+fn say(x: impl Display) {
+    println!("{}", printable(&x.to_string()));
 }
 
 #[derive(Subcommand)]
@@ -378,8 +424,25 @@ enum Cmd {
     },
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().cmd {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    init_logging(cli.verbose, cli.quiet);
+    match run(cli.cmd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // the chain, one cause per line; messages can carry repository text, so escape them
+            let mut msg = format!("error: {e}");
+            for c in e.chain().skip(1) {
+                msg.push_str(&format!("\n  caused by: {c}"));
+            }
+            eprintln!("{}", printable(&msg));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
         Cmd::Publish { inp, repo, channel, keep, rewrite, versions, level, gate, exe_anchor_every, sign_key, repo_id, index_valid_days } => {
             let inputs = inp.inputs();
             let mut versions = versions;
@@ -388,11 +451,16 @@ fn main() -> Result<()> {
                 bail!("nothing to publish: give --versions and/or --release");
             }
             let cfg = PublishConfig { channel, keep, rewrite, versions, level, exe_anchor_every, gate: gate.config(), sign: SignConfig { key: sign_key, repo_id, valid_days: index_valid_days } };
-            publish::publish(&inputs, &repo, &cfg).map(drop)
+            say(publish::publish(&inputs, &repo, &cfg)?);
+            Ok(())
         }
-        Cmd::Push { from, to, s3 } => publish::push::push(&from, &s3.repo(&to)?).map(drop),
+        Cmd::Push { from, to, s3 } => {
+            say(publish::push::push(&from, &s3.repo(&to)?)?);
+            Ok(())
+        }
         Cmd::Gc { repo, s3, delete, grace_hours, check } => {
             let r = publish::gc::gc(&s3.repo(&repo)?, &publish::gc::GcConfig { delete, grace_secs: grace_hours * 3600 })?;
+            say(&r);
             if check && !r.complete() {
                 bail!("repository incomplete: {} missing, {} with a wrong size", r.missing.len(), r.wrong_size.len());
             }
@@ -406,16 +474,30 @@ fn main() -> Result<()> {
                 (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
             };
             let o = client::InstallOptions { retail_root: &retail, work: &work, channel: &channel, version, cache_limit: cache_mb.saturating_mul(1 << 20), rescan, keep_trees, root_key: root_key.as_ref() };
-            client::install(&s3.repo(&repo)?, &o).map(drop)
+            say(client::install(&s3.repo(&repo)?, &o)?);
+            Ok(())
         }
         Cmd::Verify { inp, retail, work, channel, version } => {
-            if !verify::verify(&inp.inputs(), &retail, &work, &channel, version)?.ok() {
+            let r = verify::verify(&inp.inputs(), &retail, &work, &channel, version)?;
+            say(&r);
+            if !r.ok() {
                 bail!("verification failed");
             }
             Ok(())
         }
-        Cmd::Keygen { out } => sign::keygen(&out),
-        Cmd::Delegate { root_key, release_pub, repo_id, valid_days, out } => sign::delegate(&root_key, &release_pub, &repo_id, valid_days, &out),
+        Cmd::Keygen { out } => {
+            let pk = sign::keygen(&out)?;
+            say(format_args!("wrote {} (keep secret) and {}\npublic key: {}", out.with_extension("key").display(), out.with_extension("pub").display(), hex(pk.as_bytes())));
+            Ok(())
+        }
+        Cmd::Delegate { root_key, release_pub, repo_id, valid_days, out } => {
+            let k = sign::delegate(&root_key, &release_pub, &repo_id, valid_days, &out)?;
+            say(format_args!("wrote {} (sequence {}, valid {valid_days} days, repo id {})", out.display(), k.sequence, k.repo_id));
+            for e in &k.keys {
+                say(format_args!("  release key {} may sign: {}", e.key, e.channels.join(", ")));
+            }
+            Ok(())
+        }
         Cmd::ScanRetail { root, out } => legacy::retail::scan(&root, &out),
         Cmd::DiffRetail { a, b, limit } => legacy::retail::diff(&a, &b, limit),
         Cmd::ScanFaf { inp, out, skip_md5 } => analysis::faf_scan::run(&inp.inputs(), &out, !skip_md5),

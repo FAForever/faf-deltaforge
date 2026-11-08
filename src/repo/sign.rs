@@ -53,7 +53,7 @@ pub struct Envelope {
     pub sig: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct KeysPayload {
     pub format: u32,
     pub repo_id: String,
@@ -153,8 +153,8 @@ pub fn load_public_key(s: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&a).map_err(|e| anyhow!("bad public key: {e}"))
 }
 
-/// Write `<out>.key` (secret, hex, mode 0600) and `<out>.pub` (public, hex).
-pub fn keygen(out: &Path) -> Result<()> {
+/// Write `<out>.key` (secret, hex, mode 0600) and `<out>.pub` (public, hex); returns the public key.
+pub fn keygen(out: &Path) -> Result<VerifyingKey> {
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).map_err(|e| anyhow!("no randomness: {e}"))?;
     let sk = SigningKey::from_bytes(&seed);
@@ -175,8 +175,7 @@ pub fn keygen(out: &Path) -> Result<()> {
     #[cfg(not(unix))]
     std::fs::write(&kp, format!("{}\n", hex(&seed)))?;
     std::fs::write(&pp, format!("{}\n", hex(sk.verifying_key().as_bytes())))?;
-    println!("wrote {} (keep secret) and {}\npublic key: {}", kp.display(), pp.display(), hex(sk.verifying_key().as_bytes()));
-    Ok(())
+    Ok(sk.verifying_key())
 }
 
 fn sign(payload: String, sk: &SigningKey, with_key: bool) -> Envelope {
@@ -206,8 +205,9 @@ pub fn parse_release_spec(spec: &str) -> Result<KeyEntry> {
     Ok(KeyEntry { key: hex(load_public_key(k)?.as_bytes()), channels: chans })
 }
 
-/// Root key signs the list of allowed release keys (specs: see [`parse_release_spec`]).
-pub fn delegate(root_key: &Path, release_specs: &[String], repo_id: &str, valid_days: u64, out: &Path) -> Result<()> {
+/// Root key signs the list of allowed release keys (specs: see [`parse_release_spec`]); returns what it
+/// signed.
+pub fn delegate(root_key: &Path, release_specs: &[String], repo_id: &str, valid_days: u64, out: &Path) -> Result<KeysPayload> {
     let root = load_signing_key(root_key)?;
     let keys: Vec<KeyEntry> = release_specs.iter().map(|p| parse_release_spec(p)).collect::<Result<_>>()?;
     let t = now();
@@ -222,16 +222,13 @@ pub fn delegate(root_key: &Path, release_specs: &[String], repo_id: &str, valid_
         }
         sequence = sequence.max(old.sequence + 1);
     }
-    let payload = serde_json::to_string(&KeysPayload { format: FORMAT, repo_id: repo_id.into(), sequence, issued: t, expires: t + valid_days * 86400, keys: keys.clone() })?;
+    let signed = KeysPayload { format: FORMAT, repo_id: repo_id.into(), sequence, issued: t, expires: t + valid_days * 86400, keys };
+    let payload = serde_json::to_string(&signed)?;
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
     crate::util::write_atomic(out, &serde_json::to_vec_pretty(&sign(payload, &root, false))?)?;
-    println!("wrote {} (sequence {sequence}, valid {valid_days} days, repo id {repo_id})", out.display());
-    for k in &keys {
-        println!("  release key {} may sign: {}", k.key, k.channels.join(", "));
-    }
-    Ok(())
+    Ok(signed)
 }
 
 /// Hash and size of every manifest of `channel` in a local repository directory.
@@ -257,7 +254,7 @@ pub fn manifest_entries(repo_dir: &Path, channel: &str) -> Result<BTreeMap<Strin
 pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str, channel: &str) -> Result<()> {
     let kp = repo_dir.join("keys.json");
     let Ok(b) = std::fs::read(&kp) else {
-        eprintln!("warning: {} missing; clients will reject the index until the root key delegates this release key (`delegate`)", kp.display());
+        log::warn!("{} missing; clients will reject the index until the root key delegates this release key (`delegate`)", kp.display());
         return Ok(());
     };
     let env: Envelope = serde_json::from_slice(&b).with_context(|| kp.display().to_string())?;
@@ -276,7 +273,7 @@ pub fn check_delegation(repo_dir: &Path, sk: &SigningKey, repo_id: &str, channel
         bail!("release key {me} is not delegated for channel '{channel}' in {}", kp.display());
     }
     if keys.expires < now() {
-        eprintln!("warning: {} has expired; clients will reject the repository until the root key re-delegates", kp.display());
+        log::warn!("{} has expired; clients will reject the repository until the root key re-delegates", kp.display());
     }
     Ok(())
 }

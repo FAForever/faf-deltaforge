@@ -146,13 +146,13 @@ fn remove(dir: &Path) -> Result<bool> {
     } else {
         let g = dir.with_file_name(format!(".del-{name}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         if let Err(e) = std::fs::rename(dir, &g) {
-            eprintln!("warning: could not remove tree {}: {e}", dir.display());
+            log::warn!("could not remove tree {}: {e}", dir.display());
             return Ok(false);
         }
         g
     };
     if let Err(e) = std::fs::remove_dir_all(&gone) {
-        eprintln!("warning: could not delete {} (retried next time): {e}", gone.display());
+        log::warn!("could not delete {} (retried next time): {e}", gone.display());
     }
     Ok(true)
 }

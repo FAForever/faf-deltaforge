@@ -69,7 +69,7 @@ pub fn scan_entries(root: &Path) -> Result<Vec<Entry>> {
         match r {
             Ok(v) => all.extend(v),
             // an unreadable file is left out (its content cannot be a patch source), but say so
-            Err((p, e)) => eprintln!("warning: skipping {}: {e:#}", p.display()),
+            Err((p, e)) => log::warn!("skipping {}: {e:#}", p.display()),
         }
     }
     all.sort_by(|a, b| (&a.file, &a.entry).cmp(&(&b.file, &b.entry)));
@@ -96,7 +96,7 @@ pub fn read_inventory(p: &Path) -> Result<Vec<Entry>> {
 pub fn scan(root: &Path, out: &Path) -> Result<()> {
     let all = scan_entries(root)?;
     write_inventory(&all, out)?;
-    eprintln!("{} entries -> {}", all.len(), out.display());
+    log::info!("{} entries -> {}", all.len(), out.display());
     Ok(())
 }
 

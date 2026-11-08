@@ -41,7 +41,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
         let b = std::fs::read(dir.join(name))?;
         let got: String = Md5::digest(&b).iter().map(|x| format!("{x:02x}")).collect();
         if got != *md5 {
-            eprintln!("skipping {name}: md5 mismatch");
+            log::warn!("skipping {name}: md5 mismatch");
             continue;
         }
         data.push((*v, name.clone(), b));
@@ -53,7 +53,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
         anyhow::bail!("exe compares exactly two editions (steam, gog); got {} roots, {} baselines", roots.len(), baselines.len());
     }
     let srcs: Vec<Vec<u8>> = roots.iter().map(|r| std::fs::read(r.join("bin/SupremeCommander.exe"))).collect::<std::io::Result<_>>()?;
-    eprintln!("{} exe builds; sources: {:?} bytes; indexing retail ...", data.len(), srcs.iter().map(|s| s.len()).collect::<Vec<_>>());
+    log::info!("{} exe builds; sources: {:?} bytes; indexing retail ...", data.len(), srcs.iter().map(|s| s.len()).collect::<Vec<_>>());
     let idx = build_index(baselines, roots, mdiv)?;
     crate::leak::check_mdiv(mdiv)?;
     let mask = mdiv - 1;

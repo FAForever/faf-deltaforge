@@ -23,7 +23,7 @@ impl WorkLock {
         std::fs::create_dir_all(work)?;
         let f = File::create(work.join(".lock"))?;
         if f.try_lock().is_err() {
-            eprintln!("waiting for another install using {} ...", work.display());
+            log::info!("waiting for another install using {} ...", work.display());
             f.lock()?;
         }
         Ok(WorkLock(f))
@@ -64,7 +64,7 @@ impl Store {
         match std::fs::read(&p) {
             Ok(b) if content_hash(&b) == hash => Ok(Some(b)),
             Ok(_) => {
-                eprintln!("warning: store content {hash} is damaged, rebuilding it");
+                log::warn!("store content {hash} is damaged, rebuilding it");
                 let _ = std::fs::remove_file(&p);
                 Ok(None)
             }

@@ -114,7 +114,7 @@ fn read_rows(p: &Path) -> Result<Vec<Row>> {
                 let (jid, jr) = &v[j];
                 if jr.name != r.name || jr.md5 != r.md5 {
                     let (keep, drop) = if id > jid { (r, jr) } else { (jr, r) };
-                    eprintln!("note: fileId {} version {} has two rows; using {} (higher row id), ignoring {}", r.file_id, r.version, keep.name, drop.name);
+                    log::debug!("fileId {} version {} has two rows; using {} (higher row id), ignoring {}", r.file_id, r.version, keep.name, drop.name);
                 }
                 if id > jid {
                     best.insert((r.file_id, r.version), i);
@@ -237,10 +237,10 @@ pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std:
         base_path.entry(e.entry.as_ref().unwrap().to_lowercase()).or_default().push(k);
         base_content.insert(k);
     }
-    eprintln!("baseline: {} paths, {} distinct contents", base_path.len(), base_content.len());
+    log::debug!("baseline: {} paths, {} distinct contents", base_path.len(), base_content.len());
 
     // --- load all parts in parallel (md5 + central directory)
-    eprintln!("reading {} rows (md5 check: {check_md5}) ...", rows.len());
+    log::info!("reading {} rows (md5 check: {check_md5}) ...", rows.len());
     let mut parts: Vec<Part> = rows.par_iter().map(|r| load_part(dir, &r.name, &r.md5, check_md5)).collect();
     for rel in releases {
         let add = rel.rows(&logical)?;
@@ -250,7 +250,7 @@ pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std:
         rows.retain(|_| *k.next().unwrap());
         let mut k = keep.iter();
         parts.retain(|_| *k.next().unwrap());
-        eprintln!("release {} from {}: {} files", rel.version, rel.source.display(), add.iter().map(|(_, p)| p.names.len()).sum::<usize>());
+        log::info!("release {} from {}: {} files", rel.version, rel.source.display(), add.iter().map(|(_, p)| p.names.len()).sum::<usize>());
         for (r, p) in add {
             rows.push(r);
             parts.push(p);

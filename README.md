@@ -33,6 +33,11 @@ cargo test --release           # unit + end-to-end tests on a synthetic game (se
 
 Needs a current Rust toolchain (tested with cargo 1.99).
 
+**Output.** A command's result (its report) goes to stdout, progress and diagnostics to stderr. The
+log level is `info` by default; `-v` adds debug output, `-vv` trace, `-q` shows only warnings, `-qq`
+only errors. `DFNX_LOG` takes an env_logger filter and overrides the flags, e.g.
+`DFNX_LOG=gate=debug` lists every recipe the compliance gate drops (very chatty).
+
 ## Inputs (all local, none are in the repo)
 
 | Input | Default location |

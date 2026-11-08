@@ -31,7 +31,7 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64) -> Result<()> {
             }
         }
     }
-    eprintln!("checking {} distinct contents against final dictionaries ...", targets.len());
+    log::info!("checking {} distinct contents against final dictionaries ...", targets.len());
     struct Res {
         item: Item,
         ver: u32,

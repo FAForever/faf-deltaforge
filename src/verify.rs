@@ -17,19 +17,53 @@ use crate::util::content_hash;
 
 #[derive(Debug)]
 pub struct VerifyReport {
+    pub version: u32,
     /// engine-visible paths checked
     pub checked: usize,
+    /// of those, paths a FAF part provides (the rest is retail-only)
+    pub from_faf: usize,
     /// `WRONG <path>` / `MISSING <path>`
     pub bad: Vec<String>,
     /// files in the tree that the engine should not see
     pub extra: Vec<String>,
-    /// exe identical (None: the version has no exe build)
-    pub exe_ok: Option<bool>,
+    /// exe build and whether the tree's exe is identical (None: the version has no exe build)
+    pub exe: Option<(String, bool)>,
+}
+
+impl std::fmt::Display for VerifyReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "version {}: {} engine-visible paths ({} from FAF parts, {} retail-only): {} correct, {} wrong/missing, {} extra files in tree",
+            self.version,
+            self.checked,
+            self.from_faf,
+            self.checked - self.from_faf,
+            self.checked - self.bad.len(),
+            self.bad.len(),
+            self.extra.len()
+        )?;
+        for b in self.bad.iter().take(10) {
+            write!(f, "\n  {b}")?;
+        }
+        for x in self.extra.iter().take(5) {
+            write!(f, "\n  EXTRA   {x}")?;
+        }
+        if let Some((name, good)) = &self.exe {
+            write!(f, "\n  exe {name}: {}", if *good { "identical" } else { "MISMATCH" })?;
+        }
+        Ok(())
+    }
 }
 
 impl VerifyReport {
+    /// Whether the tree's exe is identical (None: the version has no exe build).
+    pub fn exe_ok(&self) -> Option<bool> {
+        self.exe.as_ref().map(|e| e.1)
+    }
+
     pub fn ok(&self) -> bool {
-        self.bad.is_empty() && self.extra.is_empty() && self.exe_ok != Some(false)
+        self.bad.is_empty() && self.extra.is_empty() && !matches!(self.exe, Some((_, false)))
     }
 }
 
@@ -86,24 +120,5 @@ pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, vers
         Some(ri) => Some((tree_hash.get(EXE_PATH) == Some(&content_hash(&std::fs::read(dir.join(&model.rows[ri].name))?)), model.rows[ri].name.clone())),
         None => None,
     };
-    let r = VerifyReport { checked: expected.len(), bad, extra, exe_ok: exe.as_ref().map(|x| x.0) };
-    println!(
-        "version {version}: {} engine-visible paths ({} from FAF parts, {} retail-only): {} correct, {} wrong/missing, {} extra files in tree",
-        r.checked,
-        faf_ref.len(),
-        r.checked - faf_ref.len(),
-        r.checked - r.bad.len(),
-        r.bad.len(),
-        r.extra.len()
-    );
-    for b in r.bad.iter().take(10) {
-        println!("  {b}");
-    }
-    for x in r.extra.iter().take(5) {
-        println!("  EXTRA   {x}");
-    }
-    if let Some((good, name)) = exe {
-        println!("  exe {name}: {}", if good { "identical" } else { "MISMATCH" });
-    }
-    Ok(r)
+    Ok(VerifyReport { version, checked: expected.len(), from_faf: faf_ref.len(), bad, extra, exe: exe.map(|(good, name)| (name, good)) })
 }

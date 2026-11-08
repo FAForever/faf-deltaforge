@@ -93,7 +93,7 @@ fn a_new_version_from_a_tree() {
     for v in [101, 102, 103] {
         install(&w, &w.repo, &work, v);
         let r = verify(&inp, &w.gog, &work, "stable", v).unwrap();
-        assert!(r.ok() && r.exe_ok == Some(true), "{v}: {r:?}");
+        assert!(r.ok() && r.exe_ok() == Some(true), "{v}: {r:?}");
     }
     let tr = work.join("trees/stable/103");
     assert_eq!(std::fs::read(tr.join("lua/added.lua")).unwrap(), b"-- added in 103");

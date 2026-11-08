@@ -76,7 +76,7 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64) -> Result<()> {
             map.entry(*m).or_insert((0, [u32::MAX; 2]));
         }
     }
-    eprintln!("{} builds, {} distinct target windows", data.len(), map.len());
+    log::info!("{} builds, {} distinct target windows", data.len(), map.len());
     let mut fnames: Vec<String> = vec![];
     if roots.len() != baselines.len() {
         anyhow::bail!("{} roots for {} baselines; give one root per baseline, same order", roots.len(), baselines.len());

@@ -107,6 +107,16 @@ pub fn read_file_or_entry(root: &Path, file: &str, entry: Option<&str>) -> Resul
     }
 }
 
+/// `s` with control characters (except newline and tab) escaped, for terminals and logs: messages can
+/// carry text from a repository or mirror (error bodies, object keys), which must not be able to send
+/// escape sequences to the user's terminal.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return s.into();
+    }
+    s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { c.escape_unicode().to_string() } else { c.to_string() }).collect::<String>().into()
+}
+
 /// `file` or `file::entry`, for messages.
 pub fn describe_loc(file: &str, entry: Option<&str>) -> String {
     match entry {
@@ -145,6 +155,12 @@ mod tests {
             assert!(is_safe_rel_path(ok), "{ok:?}");
         }
         assert_eq!(path_collision_key("Lua/A.lua"), path_collision_key("lua/a.lua"));
+    }
+
+    #[test]
+    fn printable_escapes_terminal_controls() {
+        assert_eq!(printable("ok\nline\ttab"), "ok\nline\ttab");
+        assert_eq!(printable("a\u{1b}[2Jb\rc\u{9b}"), "a\\u{1b}[2Jb\\u{d}c\\u{9b}");
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub fn run(inp: &Inputs, work: &Path, out: &Path, level: i32) -> Result<()> {
     for (k, (ri, z)) in &need {
         per_part.entry(*ri).or_default().push((*k, *z));
     }
-    eprintln!("hashing {} distinct contents in {} parts ...", need.len(), per_part.len());
+    log::info!("hashing {} distinct contents in {} parts ...", need.len(), per_part.len());
     let hashed: Vec<Vec<((u32, u64), String)>> = per_part
         .par_iter()
         .map(|(ri, list)| -> Result<Vec<_>> {

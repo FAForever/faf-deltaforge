@@ -25,14 +25,14 @@ pub(super) fn write_index(repo: &Path, channel: &str, blobs: &Blobs, signer: Opt
         Some(sk) => {
             pack_manifests(repo, channel, blobs, &mut listed)?;
             let p = sign::make_index(repo, channel, sk, &sc.repo_id, sc.valid_days, listed)?;
-            println!("signed {}: repo '{}', sequence {}, {} versions, valid {} days", index_key(channel), p.repo_id, p.sequence, p.versions.len(), sc.valid_days);
+            log::info!("signed {}: repo '{}', sequence {}, {} versions, valid {} days", index_key(channel), p.repo_id, p.sequence, p.versions.len(), sc.valid_days);
         }
         None => {
             // development only: clients with --insecure read manifests/<v>.json directly
             let mut vs: Vec<u32> = listed.keys().filter_map(|k| k.parse().ok()).collect();
             vs.sort();
             write_atomic(&repo.join(index_key(channel)), &serde_json::to_vec(&vs)?)?;
-            println!("{} is UNSIGNED (no --sign-key); clients need --insecure", index_key(channel));
+            log::warn!("{} is UNSIGNED (no --sign-key); clients need --insecure", index_key(channel));
         }
     }
     Ok(n)

@@ -60,6 +60,33 @@ pub struct GcReport {
     pub missing: Vec<String>,
     /// referenced objects whose size differs from what the index or a manifest states
     pub wrong_size: Vec<String>,
+    /// whether this run deleted (otherwise a dry run)
+    pub deleting: bool,
+    /// unreferenced objects past the grace period
+    pub due: usize,
+}
+
+impl std::fmt::Display for GcReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let waiting = if self.deleting { "within the grace period".to_string() } else { format!("not deleted (dry run; {} past the grace period)", self.due) };
+        write!(
+            f,
+            "gc: {} live, {} unreferenced ({:.1} MB): {} deleted ({:.1} MB), {} {waiting}; {} foreign objects left alone; {} missing, {} with a wrong size",
+            self.live,
+            self.unreferenced,
+            mb(self.unreferenced_bytes),
+            self.deleted,
+            mb(self.deleted_bytes),
+            self.waiting,
+            self.foreign.len(),
+            self.missing.len(),
+            self.wrong_size.len()
+        )?;
+        for m in self.missing.iter().chain(&self.wrong_size).take(10) {
+            write!(f, "\n  incomplete: {m}")?;
+        }
+        Ok(())
+    }
 }
 
 impl GcReport {
@@ -86,7 +113,7 @@ pub fn gc(repo: &Repo, cfg: &GcConfig) -> Result<GcReport> {
     let mut r = GcReport { objects: listing.len(), bytes: listing.values().sum(), ..GcReport::default() };
     r.channels = listing.keys().filter_map(|k| k.strip_prefix("channels/")?.strip_suffix("/index.json").filter(|c| valid_channel(c)).map(String::from)).collect();
     r.channels.sort();
-    eprintln!("gc {}: {} objects ({:.1} MB), channels: {}", repo.describe(), r.objects, mb(r.bytes), if r.channels.is_empty() { "none".into() } else { r.channels.join(", ") });
+    log::info!("gc {}: {} objects ({:.1} MB), channels: {}", repo.describe(), r.objects, mb(r.bytes), if r.channels.is_empty() { "none".into() } else { r.channels.join(", ") });
 
     // 1. mark (fails closed)
     let mut live: Live = HashMap::new();
@@ -148,22 +175,8 @@ pub fn gc(repo: &Repo, cfg: &GcConfig) -> Result<GcReport> {
         r.waiting -= r.deleted;
         repo.put(GC_STATE, &serde_json::to_vec_pretty(&state)?)?;
     }
-    let waiting = if cfg.delete { "within the grace period".to_string() } else { format!("not deleted (dry run; {} past the grace period)", due.len()) };
-    println!(
-        "gc: {} live, {} unreferenced ({:.1} MB): {} deleted ({:.1} MB), {} {waiting}; {} foreign objects left alone; {} missing, {} with a wrong size",
-        r.live,
-        r.unreferenced,
-        mb(r.unreferenced_bytes),
-        r.deleted,
-        mb(r.deleted_bytes),
-        r.waiting,
-        r.foreign.len(),
-        r.missing.len(),
-        r.wrong_size.len()
-    );
-    for m in r.missing.iter().chain(&r.wrong_size).take(10) {
-        println!("  incomplete: {m}");
-    }
+    r.deleting = cfg.delete;
+    r.due = due.len();
     Ok(r)
 }
 
@@ -171,7 +184,7 @@ fn load_state(repo: &Repo) -> Result<State> {
     match repo.get(GC_STATE, MAX_META) {
         Ok(b) => Ok(serde_json::from_slice(&b).unwrap_or_else(|e| {
             // starting over only delays deletions, it never deletes earlier
-            eprintln!("warning: {GC_STATE} unreadable ({e}); grace periods start again");
+            log::warn!("{GC_STATE} unreadable ({e}); grace periods start again");
             State::default()
         })),
         Err(e) if e.is::<crate::repo::transport::NotFound>() => Ok(State::default()),

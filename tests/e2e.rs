@@ -20,7 +20,7 @@ fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> 
 fn assert_verified(w: &World, retail: &Path, work: &Path, version: u32) {
     let r = verify(&w.inputs, retail, work, "stable", version).unwrap();
     assert!(r.ok(), "version {version}: {r:?}");
-    assert_eq!(r.exe_ok, Some(true));
+    assert_eq!(r.exe_ok(), Some(true));
 }
 
 fn manifest(w: &World, v: u32) -> Manifest {

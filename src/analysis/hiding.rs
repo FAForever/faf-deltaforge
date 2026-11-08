@@ -23,7 +23,7 @@ pub fn run(inp: &Inputs, out: &Path) -> Result<()> {
             }
         }
     }
-    eprintln!("{} retail archives: {:?}", arch.len(), arch.iter().map(|(k, v)| (k.as_str(), v.len())).collect::<Vec<_>>());
+    log::info!("{} retail archives: {:?}", arch.len(), arch.iter().map(|(k, v)| (k.as_str(), v.len())).collect::<Vec<_>>());
     let mut by_version: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         by_version.entry(r.version).or_default().push(i);

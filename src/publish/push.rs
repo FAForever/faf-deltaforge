@@ -10,9 +10,16 @@ use crate::util::{is_content_hash, mb};
 
 #[derive(Debug, Default)]
 pub struct PushReport {
+    pub channels: Vec<String>,
     pub uploaded: usize,
     pub skipped: usize,
     pub bytes: u64,
+}
+
+impl std::fmt::Display for PushReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pushed {} blobs ({:.1} MB), {} already present; channels: {}", self.uploaded, mb(self.bytes), self.skipped, self.channels.join(", "))
+    }
 }
 
 /// Blobs first (skipping those already there), then every channel's manifests, keys.json, and the channel
@@ -40,7 +47,7 @@ pub fn push(from: &Path, to: &Repo) -> Result<PushReport> {
     };
     let blobs = files("blobs", &|n| is_content_hash(&format!("sha256:{n}")))?;
     let (up, skip, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0));
-    eprintln!("pushing {} blobs to {} ...", blobs.len(), to.describe());
+    log::info!("pushing {} blobs to {} ...", blobs.len(), to.describe());
     blobs.par_iter().try_for_each(|(key, p)| -> Result<()> {
         if to.exists(key)? {
             skip.fetch_add(1, Relaxed);
@@ -63,9 +70,7 @@ pub fn push(from: &Path, to: &Repo) -> Result<PushReport> {
     for c in &channels {
         to.put(&index_key(c), &std::fs::read(from.join(index_key(c)))?)?;
     }
-    let r = PushReport { uploaded: up.into_inner(), skipped: skip.into_inner(), bytes: bytes.into_inner() };
-    println!("pushed {} blobs ({:.1} MB), {} already present; channels: {}", r.uploaded, mb(r.bytes), r.skipped, channels.join(", "));
-    Ok(r)
+    Ok(PushReport { channels, uploaded: up.into_inner(), skipped: skip.into_inner(), bytes: bytes.into_inner() })
 }
 
 /// Channels of a local repository directory that have an index.

@@ -67,6 +67,33 @@ pub struct InstallReport {
     /// how the manifest was obtained and how many bytes that took
     pub manifest_via: manifest::Via,
     pub manifest_bytes: u64,
+    /// wall time of the install
+    pub seconds: f64,
+}
+
+impl std::fmt::Display for InstallReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "installed {}/{} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {} ({} old trees pruned); store evicted {} files ({:.1} MB), now {:.1} MB",
+            self.channel,
+            self.version,
+            self.seconds,
+            self.manifest_via,
+            mb(self.manifest_bytes),
+            self.entries,
+            self.from_store,
+            self.copied,
+            self.downloaded,
+            mb(self.download_bytes),
+            self.hops,
+            self.tree.display(),
+            self.trees_pruned.len(),
+            self.evicted.0,
+            mb(self.evicted.1),
+            mb(self.store_bytes)
+        )
+    }
 }
 
 pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
@@ -112,26 +139,8 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         sequence,
         manifest_via: fetched.via,
         manifest_bytes: fetched.bytes,
+        seconds: t0.elapsed().as_secs_f64(),
     };
-    println!(
-        "installed {}/{} in {:.1}s: manifest {:?} ({:.2} MB); {} entries ({} from store, {} copied from retail, {} downloaded = {:.2} MB, {} intermediate hops); tree {} ({} old trees pruned); store evicted {} files ({:.1} MB), now {:.1} MB",
-        o.channel,
-        version,
-        t0.elapsed().as_secs_f64(),
-        r.manifest_via,
-        mb(r.manifest_bytes),
-        r.entries,
-        r.from_store,
-        r.copied,
-        r.downloaded,
-        mb(r.download_bytes),
-        r.hops,
-        r.tree.display(),
-        r.trees_pruned.len(),
-        r.evicted.0,
-        mb(r.evicted.1),
-        mb(r.store_bytes)
-    );
     Ok(r)
 }
 
@@ -142,7 +151,7 @@ fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(manifest::Fetched,
     match o.root_key {
         Some(pk) => {
             let idx = sign::verify_index(repo, pk, o.work, o.channel)?;
-            eprintln!("signature ok: repo '{}', channel '{}', index sequence {}", idx.repo_id, idx.channel, idx.sequence);
+            log::info!("signature ok: repo '{}', channel '{}', index sequence {}", idx.repo_id, idx.channel, idx.sequence);
             let v = match o.version {
                 Some(v) => v,
                 None => newest(&mut idx.versions.keys().filter_map(|k| k.parse().ok()))?,
@@ -150,7 +159,7 @@ fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(manifest::Fetched,
             Ok((manifest::fetch_signed(repo, &idx, o.work, o.channel, v)?, Some(idx.sequence), v))
         }
         None => {
-            eprintln!("WARNING: --insecure, the repository is not verified");
+            log::warn!("--insecure: the repository is not verified");
             let v = match o.version {
                 Some(v) => v,
                 None => {
@@ -172,7 +181,7 @@ pub fn load_retail_index(root: &Path, work: &Path, rescan: bool) -> Result<Retai
     let root_s = std::fs::canonicalize(root).with_context(|| format!("retail root {}", root.display()))?.to_string_lossy().into_owned();
     let same_root = std::fs::read_to_string(&root_file).is_ok_and(|r| r == root_s);
     if rescan || !idx.exists() || !same_root {
-        eprintln!("indexing retail install {} ...", root.display());
+        log::info!("indexing retail install {} ...", root.display());
         let entries = scan_entries(root)?;
         if !entries.iter().any(|e| e.entry.is_none() && e.file.eq_ignore_ascii_case(RETAIL_EXE)) {
             bail!("{} does not look like a Forged Alliance install (no {RETAIL_EXE})", root.display());

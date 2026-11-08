@@ -59,7 +59,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, rv: &super::ReportVersions) -> 
     }
     let mut work: Vec<(u32, Vec<(Item, usize)>)> = chains.into_iter().collect();
     work.sort_by_key(|(p, _)| *p);
-    eprintln!("{} paths; computing recipes for {} policies (level {level}) ...", work.len(), POLICIES.len());
+    log::info!("{} paths; computing recipes for {} policies (level {level}) ...", work.len(), POLICIES.len());
 
     let errs = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<(u32, PathRes)> = work
@@ -154,7 +154,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, rv: &super::ReportVersions) -> 
                 Ok(v) => Some((*pid, v)),
                 Err(e) => {
                     errs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("error {}: {e:#}", id_names[*pid as usize]);
+                    log::error!("{}: {e:#}", id_names[*pid as usize]);
                     None
                 }
             }

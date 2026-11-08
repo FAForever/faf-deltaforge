@@ -261,7 +261,9 @@ Rules the code keeps; changes must not break them (most are covered by tests, se
 
 ```
 src/
-  main.rs          CLI only: arguments, shared argument groups, dispatch
+  main.rs          CLI only: arguments, shared argument groups, dispatch, output (reports to
+                   stdout, `log` records to stderr; the library never prints, except the
+                   measurement commands' results)
   lib.rs           module map
   util.rs          hashes, path checks, atomic writes, zip reads
   codec.rs         zstd (with prefix) and bsdiff, both directions

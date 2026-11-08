@@ -30,7 +30,7 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64, min_cover: u64, min_windows: usi
             }
         }
     }
-    eprintln!("checking {} distinct contents ...", targets.len());
+    log::info!("checking {} distinct contents ...", targets.len());
 
     // --- 3. check
     struct Res {

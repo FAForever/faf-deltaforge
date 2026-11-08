@@ -54,7 +54,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, rv: &super::ReportVersions) -> 
         }
     }
     let total: usize = per_path.values().map(|v| v.len()).sum();
-    eprintln!("{} paths, {total} distinct contents; compressing (level {level}) ...", per_path.len());
+    log::info!("{} paths, {total} distinct contents; compressing (level {level}) ...", per_path.len());
 
     let mut work: Vec<(u32, Vec<Content>)> = per_path.into_iter().collect();
     work.sort_by_key(|(p, _)| *p);
@@ -96,7 +96,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, rv: &super::ReportVersions) -> 
         })();
         if let Err(e) = r {
             errs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("error {}: {e:#}", id_names[*pid as usize]);
+            log::error!("{}: {e:#}", id_names[*pid as usize]);
         }
     });
     let table: HashMap<(u32, (u32, u64)), &Content> = work.iter().flat_map(|(p, v)| v.iter().map(move |c| ((*p, c.key), c))).collect();

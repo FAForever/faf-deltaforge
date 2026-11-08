@@ -173,7 +173,7 @@ pub fn build_index(baselines: &[PathBuf], roots: &[PathBuf], mdiv: u64) -> Resul
         }
         base_id.push(ids);
     }
-    eprintln!("indexing {} baseline files (window sampling 1/{mdiv}) ...", groups.len());
+    log::info!("indexing {} baseline files (window sampling 1/{mdiv}) ...", groups.len());
     let parts: Vec<Vec<(u64, u32)>> = groups
         .par_iter()
         .zip(base_id.par_iter())
@@ -202,7 +202,7 @@ pub fn build_index(baselines: &[PathBuf], roots: &[PathBuf], mdiv: u64) -> Resul
     let index: Vec<u64> = pairs.iter().map(|p| p.0).collect();
     let index_src: Vec<u32> = pairs.iter().map(|p| p.1).collect();
     drop(pairs);
-    eprintln!("index: {} sampled windows ({:.1} GB)", index.len(), index.len() as f64 * 12e-9);
+    log::debug!("index: {} sampled windows ({:.1} GB)", index.len(), index.len() as f64 * 12e-9);
 
     Ok(Index { keys: index, ids: index_src, srcs, editions })
 }
