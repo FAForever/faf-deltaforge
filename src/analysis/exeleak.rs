@@ -7,10 +7,11 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::compliance::{covered, windows};
-use crate::inventory::Entry;
+use crate::leak::{covered, windows};
+use crate::legacy::Inputs;
+use crate::legacy::retail::Entry;
 
 fn sections(b: &[u8]) -> Vec<(String, u64, u64)> {
     let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
@@ -26,8 +27,9 @@ fn sections(b: &[u8]) -> Vec<(String, u64, u64)> {
     v
 }
 
-pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64) -> Result<()> {
-    crate::compliance::check_mdiv(mdiv)?;
+pub fn run(inp: &Inputs, out: &Path, mdiv: u64) -> Result<()> {
+    let Inputs { legacy_dir: dir, files_csv, baselines, roots, .. } = inp;
+    crate::leak::check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let mut builds: Vec<(u32, String, String)> = vec![];
     for l in std::io::BufRead::lines(BufReader::new(File::open(files_csv)?)) {

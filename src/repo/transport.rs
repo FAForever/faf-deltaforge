@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::util::hex;
+
 /// A missing object (HTTP 404 / no such file). Typed so callers do not have to match error text.
 #[derive(Debug)]
 pub struct NotFound(pub String);
@@ -191,10 +193,6 @@ fn encode_path(p: &str) -> String {
         }
     }
     o
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn hmac(key: &[u8], msg: &[u8]) -> Vec<u8> {

@@ -8,11 +8,15 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::faf::{build, Class, Item, Model};
-use crate::inventory::Entry;
-use crate::simulate::{load_extra, read_zip_entry, read_zip_idx, zpatch};
+use crate::legacy::history::{Class, Item, Model};
+use crate::legacy::Inputs;
+use crate::legacy::retail::Entry;
+use crate::legacy::derived::load as load_extra;
+use crate::util::read_zip_entry;
+use crate::util::read_zip_idx;
+use crate::codec::zstd_size as zpatch;
 
 #[derive(Clone, Default)]
 struct Rec {
@@ -31,9 +35,10 @@ struct PathRes {
 
 const POLICIES: [Option<f64>; 4] = [None, Some(0.2), Some(0.3), Some(0.5)];
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, out: &Path, level: i32) -> Result<()> {
-    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
-    let manifests = crate::manifest::resolve(&rows, &parts, &id_names);
+pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
+    let Inputs { legacy_dir: dir, baselines, roots, derived_csv, .. } = inp;
+    let Model { rows, parts, id_names, .. } = inp.model(false)?;
+    let manifests = crate::analysis::manifest::resolve(&rows, &parts, &id_names);
     let extra = load_extra(derived_csv)?;
     let mut by_path: HashMap<String, (String, String)> = HashMap::new();
     for l in BufReader::new(File::open(&baselines[0])?).lines() {

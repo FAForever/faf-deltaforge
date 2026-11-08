@@ -4,81 +4,15 @@ use anyhow::{anyhow, Result};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
-use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter};
 
-use crate::faf::{build, Class, Item, Model};
-use crate::inventory::Entry;
-
-fn wlog(n: usize) -> u32 {
-    (usize::BITS - n.max(1 << 16).leading_zeros() + 1).clamp(17, 31)
-}
-
-pub(crate) fn zpatch(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<usize> {
-    Ok(zpatch_bytes(src, prefix, level)?.len())
-}
-
-pub(crate) fn zpatch_bytes(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<Vec<u8>> {
-    let wl = wlog(src.len() + prefix.map_or(0, |p| p.len()));
-    let level = if src.len() > (32 << 20) { level.min(9) } else { level };
-    let mut c = CCtx::create();
-    c.set_parameter(CParameter::CompressionLevel(level)).map_err(|e| anyhow!("{e}"))?;
-    c.set_parameter(CParameter::WindowLog(wl)).map_err(|e| anyhow!("{e}"))?;
-    if let Some(p) = prefix {
-        c.ref_prefix(p).map_err(|e| anyhow!("{e}"))?;
-    }
-    let mut dst = vec![0u8; zstd::zstd_safe::compress_bound(src.len())];
-    let n = c.compress2(&mut dst[..], src).map_err(|e| anyhow!("{e}"))?;
-    dst.truncate(n);
-    // verify roundtrip
-    let mut d = DCtx::create();
-    d.set_parameter(DParameter::WindowLogMax(31)).map_err(|e| anyhow!("{e}"))?;
-    if let Some(p) = prefix {
-        d.ref_prefix(p).map_err(|e| anyhow!("{e}"))?;
-    }
-    let mut out = vec![0u8; src.len()];
-    let k = d.decompress(&mut out[..], &dst[..]).map_err(|e| anyhow!("{e}"))?;
-    if k != src.len() || out != src {
-        return Err(anyhow!("patch roundtrip mismatch"));
-    }
-    Ok(dst)
-}
-
-pub(crate) fn read_zip_entry(p: &Path, entry: &str) -> Result<Vec<u8>> {
-    let mut z = zip::ZipArchive::new(BufReader::new(File::open(p)?))?;
-    let mut f = z.by_name(entry)?;
-    let mut v = Vec::with_capacity(f.size() as usize);
-    f.read_to_end(&mut v)?;
-    Ok(v)
-}
-
-pub(crate) fn read_zip_idx(p: &Path, idx: u32) -> Result<Vec<u8>> {
-    let mut z = zip::ZipArchive::new(BufReader::new(File::open(p)?))?;
-    let mut f = z.by_index(idx as usize)?;
-    let mut v = Vec::with_capacity(f.size() as usize);
-    f.read_to_end(&mut v)?;
-    Ok(v)
-}
-
-pub(crate) type Extra = HashMap<(String, u32, u64), Vec<(usize, String, String)>>;
-
-pub(crate) fn load_extra(derived_csv: &Path) -> Result<Extra> {
-    let mut extra: Extra = HashMap::new();
-    if derived_csv.exists() {
-        for l in BufReader::new(File::open(derived_csv)?).lines().skip(1) {
-            let l = l?;
-            let c: Vec<&str> = l.splitn(5, ',').collect();
-            let srcs = c[4].split(';').filter_map(|x| {
-                let f: Vec<&str> = x.split('|').collect();
-                Some((f[0].parse().ok()?, f[1].to_string(), f[2].to_string()))
-            });
-            extra.insert((c[0].to_string(), u32::from_str_radix(c[1], 16)?, c[2].parse()?), srcs.collect());
-        }
-    }
-
-    Ok(extra)
-}
+use crate::legacy::history::{Class, Item, Model};
+use crate::legacy::Inputs;
+use crate::legacy::retail::Entry;
+use crate::codec::zstd_size as zpatch;
+use crate::legacy::derived::load as load_extra;
+use crate::util::{read_zip_entry, read_zip_idx};
 
 struct Content {
     key: (u32, u64),
@@ -92,9 +26,10 @@ struct Content {
     n_src: usize,
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], roots: &[std::path::PathBuf], derived_csv: &Path, out: &Path, level: i32) -> Result<()> {
-    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
-    let manifests = crate::manifest::resolve(&rows, &parts, &id_names);
+pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
+    let Inputs { legacy_dir: dir, baselines, roots, derived_csv, .. } = inp;
+    let Model { rows, parts, id_names, .. } = inp.model(false)?;
+    let manifests = crate::analysis::manifest::resolve(&rows, &parts, &id_names);
 
     // baseline source index from the Steam inventory
     let mut by_path: HashMap<String, (String, String)> = HashMap::new();

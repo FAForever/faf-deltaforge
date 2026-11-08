@@ -9,7 +9,8 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use zstd::zstd_safe::{CCtx, CParameter, DCtx};
 
-use crate::faf::{build, Class, Item, Model};
+use crate::legacy::history::{Class, Item, Model};
+use crate::legacy::Inputs;
 
 fn compress(src: &[u8], prefix: Option<&[u8]>, level: i32) -> Result<Vec<u8>> {
     let mut c = CCtx::create();
@@ -60,7 +61,7 @@ fn pct(v: &[usize], p: f64) -> usize {
 /// only bias is that unmounted parts are included: about 10.8 MB of overlay at 3840 that the game never
 /// sees (DESIGN-NEXT.md, mount order). The numbers recorded so far were made with this model. `publish`
 /// and `verify` (`proto::plan`) use the engine rule.
-pub fn resolve(rows: &[crate::faf::Row], parts: &[crate::faf::Part], id_names: &[String]) -> Vec<(u32, Vec<(Item, usize)>)> {
+pub fn resolve(rows: &[crate::legacy::history::Row], parts: &[crate::legacy::history::Part], id_names: &[String]) -> Vec<(u32, Vec<(Item, usize)>)> {
     let mut by_version: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         by_version.entry(r.version).or_default().push(i);
@@ -85,8 +86,9 @@ pub fn resolve(rows: &[crate::faf::Row], parts: &[crate::faf::Part], id_names: &
     manifests
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::path::PathBuf], work: &Path, out: &Path, level: i32) -> Result<()> {
-    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
+pub fn run(inp: &Inputs, work: &Path, out: &Path, level: i32) -> Result<()> {
+    let Inputs { legacy_dir: dir, .. } = inp;
+    let Model { rows, parts, id_names, .. } = inp.model(false)?;
 
     let manifests = resolve(&rows, &parts, &id_names);
 

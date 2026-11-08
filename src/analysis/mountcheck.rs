@@ -5,9 +5,10 @@
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::faf::{build, Class, Item, Model};
+use crate::legacy::history::{Class, Item, Model};
+use crate::legacy::Inputs;
 
 /// Names of the mounted nx2 parts according to an init file; None = no whitelist (everything mounted).
 fn whitelist(text: &str) -> Option<HashSet<String>> {
@@ -30,8 +31,9 @@ fn whitelist(text: &str) -> Option<HashSet<String>> {
     None
 }
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], out: &Path) -> Result<()> {
-    let Model { rows, logical, parts, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
+pub fn run(inp: &Inputs, out: &Path) -> Result<()> {
+    let Inputs { legacy_dir: dir, .. } = inp;
+    let Model { rows, logical, parts, .. } = inp.model(false)?;
     let mut by_version: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         by_version.entry(r.version).or_default().push(i);

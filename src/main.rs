@@ -1,27 +1,87 @@
-//! deltaforge-nx: measurement test field and prototype. See DESIGN-NEXT.md
-// CLI entry points take many paths/options and the analyses use ad-hoc tuple types on purpose
-#![allow(clippy::too_many_arguments, clippy::type_complexity)]
-mod compliance;
-mod editiondiff;
-mod exe;
-mod exeleak;
-mod faf;
-mod finalcheck;
-mod hiding;
-mod inventory;
-mod keyframes;
-mod manifest;
-mod proto;
-mod remote;
-mod mountcheck;
-mod sign;
-mod simulate;
-
-use clap::{Parser, Subcommand};
+//! Command line. Only argument parsing and dispatch; the work is in the library (`src/lib.rs`).
+use anyhow::{bail, Result};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
+use deltaforge_nx::legacy::Inputs;
+use deltaforge_nx::publish::{GateConfig, PublishConfig, SignConfig};
+use deltaforge_nx::repo::{sign, transport, Repo};
+use deltaforge_nx::{analysis, client, legacy, publish, verify};
+
+/// Inputs shared by most commands. Defaults are the test machine's paths; override with the flags or
+/// the environment variables.
+#[derive(Args, Clone)]
+struct InputArgs {
+    /// Directory with the legacy FAF files
+    #[arg(long, env = "DFNX_LEGACY_DIR", default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
+    dir: PathBuf,
+    #[arg(long, default_value = "data/updates_faf_files.csv")]
+    files_csv: PathBuf,
+    #[arg(long, default_value = "data/updates_faf.csv")]
+    logical_csv: PathBuf,
+    /// Retail inventories (JSONL from scan-retail), one per edition
+    #[arg(long, env = "DFNX_BASELINES", value_delimiter = ',', default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
+    baseline: Vec<PathBuf>,
+    /// Retail install roots, same order as --baseline
+    #[arg(long, env = "DFNX_ROOTS", value_delimiter = ',', default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
+    roots: Vec<PathBuf>,
+    /// Extra retail sources per derived content (from `compliance`)
+    #[arg(long, default_value = "out/derived_sources.csv")]
+    derived: PathBuf,
+}
+
+impl InputArgs {
+    fn inputs(self) -> Inputs {
+        Inputs { legacy_dir: self.dir, files_csv: self.files_csv, logical_csv: self.logical_csv, baselines: self.baseline, roots: self.roots, derived_csv: self.derived }
+    }
+}
+
+#[derive(Args)]
+struct S3Args {
+    /// S3-compatible endpoint (default: $AWS_ENDPOINT_URL or AWS); credentials from AWS_ACCESS_KEY_ID /
+    /// AWS_SECRET_ACCESS_KEY, anonymous without
+    #[arg(long)]
+    s3_endpoint: Option<String>,
+    #[arg(long)]
+    s3_region: Option<String>,
+}
+
+impl S3Args {
+    fn repo(self, spec: &str) -> Result<Repo> {
+        Repo::parse(spec, &transport::Opts { s3_endpoint: self.s3_endpoint, s3_region: self.s3_region })
+    }
+}
+
+#[derive(Args)]
+struct GateArgs {
+    /// Max retail bytes a single overlay recipe may carry (lower-bound measurement)
+    #[arg(long, default_value_t = 65536)]
+    max_leak: u64,
+    /// Same for an exe recipe (bsdiff anchors need a literal budget, see DESIGN-NEXT.md 4.12)
+    #[arg(long, default_value_t = 1048576)]
+    max_leak_exe: u64,
+    /// Window sampling divisor of the gate (power of two; smaller = finer, more memory)
+    #[arg(long, default_value_t = 32)]
+    leak_mdiv: u64,
+    /// Disable the compliance gate
+    #[arg(long)]
+    no_leak_gate: bool,
+    /// Publish even if recipes over budget leave an edition without a usable recipe
+    #[arg(long)]
+    allow_leak_violations: bool,
+    /// Where the gate writes its per-recipe leak list
+    #[arg(long, default_value = "out/leak_gate.csv")]
+    leak_report: PathBuf,
+}
+
+impl GateArgs {
+    fn config(self) -> GateConfig {
+        GateConfig { enabled: !self.no_leak_gate, mdiv: self.leak_mdiv, max_leak: self.max_leak, max_leak_exe: self.max_leak_exe, allow_violations: self.allow_leak_violations, report: self.leak_report }
+    }
+}
+
 #[derive(Parser)]
-#[command(name = "deltaforge-nx")]
+#[command(name = "deltaforge-nx", about = "Next-generation FAF patching: prototype (publish/install/verify) and measurements")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -29,162 +89,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Phase 1: index every loose file and every .scd/zip entry of a retail install (JSONL).
-    ScanRetail {
-        /// Root directory of the installation
-        root: PathBuf,
-        /// Output JSONL file
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-    /// Phase 1: compare two inventories (by content hash).
-    DiffRetail {
-        a: PathBuf,
-        b: PathBuf,
-        /// Max differing entries to list
-        #[arg(long, default_value_t = 40)]
-        limit: usize,
-    },
-    /// Phase 2: resolve manifests for all FAF versions and classify against the retail baseline.
-    ScanFaf {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        /// Baseline inventories (JSONL from scan-retail), repeatable
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(short, long, default_value = "out")]
-        out: PathBuf,
-        /// Skip the MD5 verification pass (reads all 49 GB otherwise)
-        #[arg(long)]
-        skip_md5: bool,
-    },
-    /// Phase 3: zstd patch-from sizes per distinct overlay content and download scenarios.
-    Simulate {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        /// Baseline inventories; the FIRST is the one patches are generated from
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        /// Edition roots, same order as --baseline
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
-        /// Extra retail sources per content, from `compliance`
-        #[arg(long, default_value = "out/derived_sources.csv")]
-        derived: PathBuf,
-        #[arg(short, long, default_value = "out")]
-        out: PathBuf,
-        #[arg(long, default_value_t = 19)]
-        level: i32,
-    },
-    /// Mount-order check: engine order (first mounted wins, whitelist) vs highest-fileId-wins.
-    MountCheck {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(short, long, default_value = "out")]
-        out: PathBuf,
-    },
-    /// Final compliance check against final dictionaries (same-path source + derived extra sources).
-    FinalCheck {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
-        #[arg(long, default_value = "out/derived_sources.csv")]
-        derived: PathBuf,
-        #[arg(short, long, default_value = "out")]
-        out: PathBuf,
-        #[arg(long, default_value_t = 32)]
-        mdiv: u64,
-    },
-    /// Overlay patches against the GOG baseline vs the Steam baseline.
-    EditionDiff {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
-        #[arg(long, default_value = "out/derived_sources.csv")]
-        derived: PathBuf,
-        #[arg(long, default_value_t = 19)]
-        level: i32,
-    },
-    /// Hiding question: retail entries lost because their archive is no longer mounted.
-    Hiding {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(short, long, default_value = "out")]
-        out: PathBuf,
-    },
-    /// Prototype server: publish the given versions into a static repository (manifests + blobs).
+    // ------------------------------------------------------------------ prototype
+    /// Server: publish versions into a static repository (manifests + blobs + index)
     Publish {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
-        #[arg(long, default_value = "out/derived_sources.csv")]
-        derived: PathBuf,
+        #[command(flatten)]
+        inp: InputArgs,
         /// Repository directory to write
         #[arg(long, default_value = "work/repo")]
         repo: PathBuf,
-        /// Versions to publish, comma separated (each resolves to the files current at that version)
+        /// Versions to publish, comma separated
         #[arg(long, value_delimiter = ',', required = true)]
         versions: Vec<u32>,
+        /// zstd level
         #[arg(long, default_value_t = 10)]
         level: i32,
-        /// Compliance gate: max retail bytes a single overlay recipe may carry (lower-bound measurement)
-        #[arg(long, default_value_t = 65536)]
-        max_leak: u64,
-        /// Compliance gate: same for an exe recipe (bsdiff anchors need a literal budget, see DESIGN-NEXT.md 4.12)
-        #[arg(long, default_value_t = 1048576)]
-        max_leak_exe: u64,
-        /// Window sampling divisor of the gate (power of two; smaller = finer, more memory)
-        #[arg(long, default_value_t = 32)]
-        leak_mdiv: u64,
-        /// Disable the compliance gate
-        #[arg(long)]
-        no_leak_gate: bool,
-        /// Publish even if recipes over budget leave an edition without a usable recipe
-        #[arg(long)]
-        allow_leak_violations: bool,
-        /// Exe: emit retail-anchor recipes for every N-th build (0 = only for the first published build, all
-        /// others chain from the previous build; 1 = every build is an anchor, the old behaviour)
+        #[command(flatten)]
+        gate: GateArgs,
+        /// Exe: retail-anchor recipes for every N-th build (0 = only the first build; 1 = every build)
         #[arg(long, default_value_t = 0)]
         exe_anchor_every: u32,
         /// Release signing key (hex file from `keygen`); without it index.json is unsigned
@@ -196,21 +117,24 @@ enum Cmd {
         /// Validity of index.json; the publisher has to re-sign before it expires
         #[arg(long, default_value_t = 30)]
         index_valid_days: u64,
-        /// Where the gate writes its per-recipe leak list
-        #[arg(long, default_value = "out/leak_gate.csv")]
-        leak_report: PathBuf,
     },
-    /// Prototype client: build the tree for a version from a repository and a local retail install.
+    /// Upload a local repository directory to s3://bucket/prefix (or another directory)
+    Push {
+        #[arg(long, default_value = "work/repo")]
+        from: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[command(flatten)]
+        s3: S3Args,
+    },
+    /// Client: build the tree for a version from a repository and a local retail install
     Install {
         /// Repository: directory, http(s)://host/base, or s3://bucket/prefix
         #[arg(long, default_value = "work/repo")]
         repo: String,
-        /// S3-compatible endpoint (default: $AWS_ENDPOINT_URL or AWS); credentials from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, anonymous without
-        #[arg(long)]
-        s3_endpoint: Option<String>,
-        #[arg(long)]
-        s3_region: Option<String>,
-        /// Trusted root public key (hex or file); the repository's signatures are verified against it
+        #[command(flatten)]
+        s3: S3Args,
+        /// Trusted root public key (hex or file)
         #[arg(long)]
         pubkey: Option<String>,
         /// Install without verifying signatures (development only)
@@ -219,23 +143,34 @@ enum Cmd {
         /// Retail install root (read only)
         #[arg(long)]
         retail: PathBuf,
-        /// Work directory (index, content store, trees)
+        /// Work directory (retail index, content store, trees)
         #[arg(long)]
         work: PathBuf,
         #[arg(long)]
         version: u32,
-        /// Content store size limit in MB (0 = unlimited); least recently used unused content is evicted
+        /// Content store limit in MB (0 = unlimited); least recently used unused content is evicted
         #[arg(long, default_value_t = 0)]
         cache_mb: u64,
         #[arg(long)]
         rescan: bool,
     },
-    /// Generate an Ed25519 key pair: <OUT>.key (secret) and <OUT>.pub (public). Use one for the root, one for releases.
+    /// End-to-end check of an installed tree against the legacy FAF files
+    Verify {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(long)]
+        retail: PathBuf,
+        #[arg(long)]
+        work: PathBuf,
+        #[arg(long)]
+        version: u32,
+    },
+    /// Generate an Ed25519 key pair: <OUT>.key (secret) and <OUT>.pub (public)
     Keygen {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Root key signs keys.json: the release public keys that may sign index.json.
+    /// Root key signs keys.json: the release public keys that may sign index.json
     Delegate {
         #[arg(long)]
         root_key: PathBuf,
@@ -249,98 +184,57 @@ enum Cmd {
         #[arg(long, default_value = "work/repo/keys.json")]
         out: PathBuf,
     },
-    /// Upload a local repository directory to s3://bucket/prefix (or another directory).
-    Push {
-        #[arg(long, default_value = "work/repo")]
-        from: PathBuf,
-        #[arg(long)]
-        to: String,
-        #[arg(long)]
-        s3_endpoint: Option<String>,
-        #[arg(long)]
-        s3_region: Option<String>,
+
+    // ------------------------------------------------------------------ measurements
+    /// Phase 1: index every loose file and every archive entry of a retail install (JSONL)
+    ScanRetail {
+        root: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
     },
-    /// End-to-end check of an installed tree against the legacy FAF files.
-    Verify {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long)]
-        retail: PathBuf,
-        #[arg(long)]
-        work: PathBuf,
-        #[arg(long)]
-        version: u32,
+    /// Phase 1: compare two inventories by content hash
+    DiffRetail {
+        a: PathBuf,
+        b: PathBuf,
+        /// Max differing entries to list
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
     },
-    /// Exe analysis: FAF exe builds vs retail exe and vs previous build (zstd, bsdiff, leaks).
-    Exe {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
+    /// Phase 2: integrity, per-version overlay sizes and change frequency of the FAF history
+    ScanFaf {
+        #[command(flatten)]
+        inp: InputArgs,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
-        #[arg(long, default_value_t = 9)]
-        level: i32,
-        #[arg(long, default_value_t = 32)]
-        mdiv: u64,
+        /// Skip the MD5 verification pass (reads all 49 GB otherwise)
+        #[arg(long)]
+        skip_md5: bool,
     },
-    /// Exe leak origin: are the retail bytes missing from the client's own exe in its other files?
-    ExeLeak {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
-        #[arg(short, long, default_value = "out")]
-        out: PathBuf,
-        #[arg(long, default_value_t = 8)]
-        mdiv: u64,
-    },
-    /// Phase 3: keyframe policies (none / 20 / 30 / 50 %): storage and download sizes.
-    Keyframes {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
-        #[arg(long, default_value = "out/derived_sources.csv")]
-        derived: PathBuf,
+    /// Phase 3: zstd patch-from sizes per distinct overlay content and download scenarios
+    Simulate {
+        #[command(flatten)]
+        inp: InputArgs,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
         #[arg(long, default_value_t = 19)]
         level: i32,
     },
-    /// Phase 3: compliance check (retail content found in FAF files / patch literals).
+    /// Build overlay-only manifests per version and measure zstd full/delta sizes
+    BuildManifests {
+        #[command(flatten)]
+        inp: InputArgs,
+        /// Scratch dir for the compressed manifests
+        #[arg(long, default_value = "work")]
+        work: PathBuf,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 19)]
+        level: i32,
+    },
+    /// Phase 3: retail content found in FAF files / patch literals; writes derived_sources.csv
     Compliance {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        /// Edition roots, same order as --baseline
-        #[arg(long, default_values = ["/home/christian/.local/share/Steam/steamapps/common/Supreme Commander Forged Alliance", "/home/christian/faf/faf-gog"])]
-        roots: Vec<PathBuf>,
+        #[command(flatten)]
+        inp: InputArgs,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
         /// Window sampling divisor (power of two); smaller = finer, more memory
@@ -353,68 +247,104 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         min_windows: usize,
     },
-    /// Build overlay-only manifests per version and measure zstd full/delta sizes.
-    BuildManifests {
-        #[arg(long, default_value = "/home/christian/faf/legacy-featured-mod-files/updates_faf_files")]
-        dir: PathBuf,
-        #[arg(long, default_value = "data/updates_faf_files.csv")]
-        files_csv: PathBuf,
-        #[arg(long, default_value = "data/updates_faf.csv")]
-        logical_csv: PathBuf,
-        #[arg(long, default_values = ["out/steam.jsonl", "out/gog.jsonl"])]
-        baseline: Vec<PathBuf>,
-        /// Scratch dir for the compressed manifests (not committed)
-        #[arg(long, default_value = "work")]
-        work: PathBuf,
+    /// Final compliance check against final dictionaries (same-path source + derived sources)
+    FinalCheck {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 32)]
+        mdiv: u64,
+    },
+    /// Phase 3: keyframe policies (none / 20 / 30 / 50 %): storage and download sizes
+    Keyframes {
+        #[command(flatten)]
+        inp: InputArgs,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
         #[arg(long, default_value_t = 19)]
         level: i32,
     },
+    /// Exe analysis: FAF exe builds vs retail exe and vs previous build (zstd, bsdiff, leaks)
+    Exe {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 9)]
+        level: i32,
+        #[arg(long, default_value_t = 32)]
+        mdiv: u64,
+    },
+    /// Exe leak origin: are the retail bytes missing from the client's own exe in its other files?
+    ExeLeak {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        mdiv: u64,
+    },
+    /// Overlay patches against the GOG baseline vs the Steam baseline
+    EditionDiff {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(long, default_value_t = 19)]
+        level: i32,
+    },
+    /// Mount-order check: engine order (first mounted wins, whitelist) vs highest-fileId-wins
+    MountCheck {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+    },
+    /// Hiding question: retail entries lost because their archive is no longer mounted
+    Hiding {
+        #[command(flatten)]
+        inp: InputArgs,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+    },
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::ScanRetail { root, out } => inventory::scan(&root, &out),
-        Cmd::DiffRetail { a, b, limit } => inventory::diff(&a, &b, limit),
-        Cmd::Simulate { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
-            simulate::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
+        Cmd::Publish { inp, repo, versions, level, gate, exe_anchor_every, sign_key, repo_id, index_valid_days } => {
+            let cfg = PublishConfig { versions, level, exe_anchor_every, gate: gate.config(), sign: SignConfig { key: sign_key, repo_id, valid_days: index_valid_days } };
+            publish::publish(&inp.inputs(), &repo, &cfg).map(drop)
         }
-        Cmd::ExeLeak { dir, files_csv, baseline, roots, out, mdiv } => exeleak::run(&dir, &files_csv, &baseline, &roots, &out, mdiv),
-        Cmd::MountCheck { dir, files_csv, logical_csv, baseline, out } => mountcheck::run(&dir, &files_csv, &logical_csv, &baseline, &out),
-        Cmd::FinalCheck { dir, files_csv, logical_csv, baseline, roots, derived, out, mdiv } => finalcheck::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, mdiv),
-        Cmd::EditionDiff { dir, files_csv, logical_csv, baseline, roots, derived, level } => editiondiff::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, level),
-        Cmd::Hiding { dir, files_csv, logical_csv, baseline, out } => hiding::run(&dir, &files_csv, &logical_csv, &baseline, &out),
-        Cmd::Publish { dir, files_csv, logical_csv, baseline, roots, derived, repo, versions, level, max_leak, max_leak_exe, leak_mdiv, no_leak_gate, allow_leak_violations, exe_anchor_every, sign_key, repo_id, index_valid_days, leak_report } => {
-            let gc = proto::GateCfg { enabled: !no_leak_gate, mdiv: leak_mdiv, max_leak, max_leak_exe, allow_violations: allow_leak_violations, report: leak_report };
-            proto::publish(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &repo, &versions, level, &gc, exe_anchor_every, &proto::SignCfg { key: sign_key, repo_id, valid_days: index_valid_days })
-        }
-        Cmd::Install { repo, s3_endpoint, s3_region, pubkey, insecure, retail, work, version, cache_mb, rescan } => {
-            let r = remote::Repo::parse(&repo, &remote::Opts { s3_endpoint, s3_region })?;
-            let pk = match (&pubkey, insecure) {
+        Cmd::Push { from, to, s3 } => publish::push::push(&from, &s3.repo(&to)?).map(drop),
+        Cmd::Install { repo, s3, pubkey, insecure, retail, work, version, cache_mb, rescan } => {
+            let root_key = match (&pubkey, insecure) {
                 (Some(p), false) => Some(sign::load_public_key(p)?),
                 (None, true) => None,
-                (Some(_), true) => anyhow::bail!("--pubkey and --insecure exclude each other"),
-                (None, false) => anyhow::bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
+                (Some(_), true) => bail!("--pubkey and --insecure exclude each other"),
+                (None, false) => bail!("give the trusted root public key with --pubkey <hex|file> (or --insecure for development)"),
             };
-            proto::install(&r, &retail, &work, version, cache_mb, rescan, pk.as_ref())
+            let o = client::InstallOptions { retail_root: &retail, work: &work, version, cache_mb, rescan, root_key: root_key.as_ref() };
+            client::install(&s3.repo(&repo)?, &o).map(drop)
+        }
+        Cmd::Verify { inp, retail, work, version } => {
+            if !verify::verify(&inp.inputs(), &retail, &work, version)?.ok() {
+                bail!("verification failed");
+            }
+            Ok(())
         }
         Cmd::Keygen { out } => sign::keygen(&out),
         Cmd::Delegate { root_key, release_pub, repo_id, valid_days, out } => sign::delegate(&root_key, &release_pub, &repo_id, valid_days, &out),
-        Cmd::Push { from, to, s3_endpoint, s3_region } => proto::push(&from, &remote::Repo::parse(&to, &remote::Opts { s3_endpoint, s3_region })?),
-        Cmd::Verify { dir, files_csv, logical_csv, baseline, retail, work, version } => proto::verify(&dir, &files_csv, &logical_csv, &baseline, &retail, &work, version),
-        Cmd::Exe { dir, files_csv, baseline, roots, out, level, mdiv } => exe::run(&dir, &files_csv, &baseline, &roots, &out, level, mdiv),
-        Cmd::Keyframes { dir, files_csv, logical_csv, baseline, roots, derived, out, level } => {
-            keyframes::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &derived, &out, level)
-        }
-        Cmd::Compliance { dir, files_csv, logical_csv, baseline, roots, out, mdiv, min_cover, min_windows } => {
-            compliance::run(&dir, &files_csv, &logical_csv, &baseline, &roots, &out, mdiv, min_cover, min_windows)
-        }
-        Cmd::BuildManifests { dir, files_csv, logical_csv, baseline, work, out, level } => {
-            manifest::run(&dir, &files_csv, &logical_csv, &baseline, &work, &out, level)
-        }
-        Cmd::ScanFaf { dir, files_csv, logical_csv, baseline, out, skip_md5 } => {
-            faf::scan(&dir, &files_csv, &logical_csv, &baseline, &out, !skip_md5)
-        }
+        Cmd::ScanRetail { root, out } => legacy::retail::scan(&root, &out),
+        Cmd::DiffRetail { a, b, limit } => legacy::retail::diff(&a, &b, limit),
+        Cmd::ScanFaf { inp, out, skip_md5 } => analysis::faf_scan::run(&inp.inputs(), &out, !skip_md5),
+        Cmd::Simulate { inp, out, level } => analysis::simulate::run(&inp.inputs(), &out, level),
+        Cmd::BuildManifests { inp, work, out, level } => analysis::manifest::run(&inp.inputs(), &work, &out, level),
+        Cmd::Compliance { inp, out, mdiv, min_cover, min_windows } => analysis::compliance::run(&inp.inputs(), &out, mdiv, min_cover, min_windows),
+        Cmd::FinalCheck { inp, out, mdiv } => analysis::finalcheck::run(&inp.inputs(), &out, mdiv),
+        Cmd::Keyframes { inp, out, level } => analysis::keyframes::run(&inp.inputs(), &out, level),
+        Cmd::Exe { inp, out, level, mdiv } => analysis::exe::run(&inp.inputs(), &out, level, mdiv),
+        Cmd::ExeLeak { inp, out, mdiv } => analysis::exeleak::run(&inp.inputs(), &out, mdiv),
+        Cmd::EditionDiff { inp, level } => analysis::editiondiff::run(&inp.inputs(), level),
+        Cmd::MountCheck { inp, out } => analysis::mountcheck::run(&inp.inputs(), &out),
+        Cmd::Hiding { inp, out } => analysis::hiding::run(&inp.inputs(), &out),
     }
 }

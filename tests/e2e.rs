@@ -1,0 +1,317 @@
+//! End to end on a synthetic game (see `common/mod.rs`): publish -> (push / HTTP) -> install -> verify on
+//! both editions, plus the attacks and failures the client and the gate must catch.
+mod common;
+
+use anyhow::Result;
+use common::{World, VERSIONS};
+use deltaforge_nx::client::{self, InstallOptions, InstallReport};
+use deltaforge_nx::publish::{self, push::push};
+use deltaforge_nx::repo::format::{Codec, Manifest, Node, EXE_PATH};
+use deltaforge_nx::repo::{sign, Repo};
+use deltaforge_nx::util::hash_hex;
+use deltaforge_nx::verify::verify;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> Result<InstallReport> {
+    install_with(w, repo, retail, work, version, 0)
+}
+
+fn install_with(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32, cache_mb: u64) -> Result<InstallReport> {
+    let key = w.root_key();
+    client::install(repo, &InstallOptions { retail_root: retail, work, version, cache_mb, rescan: false, root_key: Some(&key) })
+}
+
+fn assert_verified(w: &World, retail: &Path, work: &Path, version: u32) {
+    let r = verify(&w.inputs, retail, work, version).unwrap();
+    assert!(r.ok(), "version {version}: {r:?}");
+    assert_eq!(r.exe_ok, Some(true));
+}
+
+fn manifest(w: &World, v: u32) -> Manifest {
+    serde_json::from_slice(&std::fs::read(w.repo.join(format!("manifests/{v}.json"))).unwrap()).unwrap()
+}
+
+fn entry<'a>(m: &'a Manifest, path: &str) -> Option<&'a Node> {
+    m.entries.iter().find(|e| e.path == path)
+}
+
+fn err_text<T: std::fmt::Debug>(r: Result<T>) -> String {
+    format!("{:#}", r.expect_err("expected an error"))
+}
+
+#[test]
+fn publish_install_verify_both_editions() {
+    let w = World::new("cycle");
+    let rep = publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    assert_eq!(rep.written, VERSIONS);
+    assert_eq!(rep.recipes_dropped, 0);
+    assert!(rep.uncovered.is_empty());
+
+    // what the manifests say
+    let (m100, m102) = (manifest(&w, 100), manifest(&w, 102));
+    assert!(entry(&m100, "units/u1.bp").is_none(), "identical to mounted retail: not in the overlay");
+    assert!(entry(&m100, "mods/x.lua").is_none(), "modules.nx2 is not whitelisted");
+    let b = entry(&m100, "lua/b.lua").expect("retail lua.scd is not mounted, so b.lua must be in the overlay");
+    assert!(b.recipes.iter().all(|r| r.codec == Codec::Copy));
+    assert!(entry(&m100, "lua/new.lua").unwrap().recipes.iter().any(|r| r.codec == Codec::Zstd));
+    let derived = entry(&m100, "units/new.dds").unwrap();
+    assert!(derived.recipes.iter().all(|r| r.codec == Codec::ZstdPatch && !r.sources.is_empty()), "dictionary repair must give the derived file retail sources");
+    assert_eq!(entry(&m100, EXE_PATH).unwrap().recipes.len(), 2, "one bsdiff anchor per distinct retail exe");
+    assert_eq!(m100.mounted_retail, ["old.scd", "units.scd"]);
+    assert_eq!(m102.mounted_retail, ["units.scd"], "init 102 drops old.scd");
+    assert_eq!(m102.aux.len(), 2, "exe 102 chains through 101 and 100");
+
+    for (name, retail) in w.editions() {
+        let work = w.work(name);
+        let mut first: Option<InstallReport> = None;
+        for v in VERSIONS {
+            let r = install(&w, &Repo::Local(w.repo.clone()), retail, &work, v).unwrap();
+            assert_verified(&w, retail, &work, v);
+            match &first {
+                None => {
+                    assert!(r.copied >= 1, "{name}: lua/b.lua comes from retail");
+                    assert_eq!(r.from_store, 0);
+                    first = Some(r);
+                }
+                Some(f) => {
+                    assert!(r.from_store > 0, "{name} {v}: unchanged contents come from the store");
+                    assert!(r.download_bytes < f.download_bytes / 4, "{name} {v}: update {} B vs fresh {} B", r.download_bytes, f.download_bytes);
+                }
+            }
+        }
+        // a second install of the same version downloads nothing
+        let again = install(&w, &Repo::Local(w.repo.clone()), retail, &work, 102).unwrap();
+        assert_eq!((again.downloaded, again.from_store), (0, again.entries));
+    }
+
+    // fresh install of the newest version walks the exe chain from the anchor
+    let r = install(&w, &Repo::Local(w.repo.clone()), &w.gog, &w.work("fresh"), 102).unwrap();
+    assert_eq!(r.hops, 2, "exe 100 and 101 are built in memory on the way to 102");
+    assert_verified(&w, &w.gog, &w.work("fresh"), 102);
+}
+
+#[test]
+fn signature_attacks_are_rejected() {
+    let w = World::new("sig");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100])).unwrap();
+    let work = w.work("a");
+    let s1 = install(&w, &local, &w.steam, &work, 100).unwrap().sequence.unwrap();
+
+    // tampered manifest
+    let mp = w.repo.join("manifests/100.json");
+    let good = std::fs::read(&mp).unwrap();
+    let mut bad = good.clone();
+    bad.push(b' ');
+    std::fs::write(&mp, &bad).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &work, 100)).contains("does not match the signed index"));
+    std::fs::write(&mp, &good).unwrap();
+
+    // rollback: an older index after the client has seen a newer one
+    let old_index = std::fs::read(w.repo.join("index.json")).unwrap();
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[101])).unwrap();
+    let s2 = install(&w, &local, &w.steam, &work, 101).unwrap().sequence.unwrap();
+    assert!(s2 > s1);
+    let new_index = std::fs::read(w.repo.join("index.json")).unwrap();
+    std::fs::write(w.repo.join("index.json"), &old_index).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &work, 100)).contains("rollback"));
+    std::fs::write(w.repo.join("index.json"), &new_index).unwrap();
+
+    // a key the root has not delegated: publish refuses, and a hand-signed index is rejected
+    let mut rogue_cfg = w.publish_config(&[100]);
+    rogue_cfg.sign.key = Some(w.keys.join("rogue.key"));
+    assert!(err_text(publish::publish(&w.inputs, &w.repo, &rogue_cfg)).contains("not delegated"));
+    let rogue = sign::load_signing_key(&w.keys.join("rogue.key")).unwrap();
+    sign::make_index(&w.repo, &rogue, "faf", 30, sign::manifest_entries(&w.repo).unwrap()).unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &work, 101)).contains("not delegated"));
+    std::fs::write(w.repo.join("index.json"), &new_index).unwrap();
+
+    // a client that trusts another root
+    let other = sign::load_public_key(&w.keys.join("rogue.pub").display().to_string()).unwrap();
+    let o = InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_mb: 0, rescan: false, root_key: Some(&other) };
+    assert!(err_text(client::install(&local, &o)).contains("not signed by the trusted root key"));
+
+    // an expired index
+    let mut short = w.publish_config(&[101]);
+    short.sign.valid_days = 0;
+    publish::publish(&w.inputs, &w.repo, &short).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(err_text(install(&w, &local, &w.steam, &work, 101)).contains("expired"));
+}
+
+#[test]
+fn client_handles_damage_and_hostile_input() {
+    let w = World::new("damage");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100, 101])).unwrap();
+    let m100 = manifest(&w, 100);
+    let new_lua = entry(&m100, "lua/new.lua").unwrap();
+
+    // corrupt blob in the repository
+    let blob = w.repo.join("blobs").join(hash_hex(new_lua.recipes[0].blob.as_ref().unwrap()));
+    let good = std::fs::read(&blob).unwrap();
+    std::fs::write(&blob, b"junk").unwrap();
+    assert!(err_text(install(&w, &local, &w.steam, &w.work("corrupt"), 100)).contains("corrupt"));
+    std::fs::write(&blob, &good).unwrap();
+
+    // a tree file written to (hard-linked into the store) is detected and rebuilt
+    let work = w.work("store");
+    install(&w, &local, &w.steam, &work, 100).unwrap();
+    let stored = work.join("store").join(hash_hex(&new_lua.hash));
+    let len = std::fs::metadata(&stored).unwrap().len() as usize;
+    std::fs::write(work.join("trees/100/lua/new.lua"), vec![0u8; len]).unwrap();
+    install(&w, &local, &w.steam, &work, 101).unwrap();
+    assert_verified(&w, &w.steam, &work, 101);
+
+    // the cache limit evicts contents the current version does not use
+    let r = install_with(&w, &local, &w.steam, &work, 101, 1).unwrap();
+    assert!(r.evicted.0 >= 1, "{r:?}");
+    assert_verified(&w, &w.steam, &work, 101);
+
+    // retail changed after it was indexed
+    let copy = w.root.join("steam-copy");
+    copy_dir(&w.steam, &copy);
+    let work = w.work("retail-changed");
+    install(&w, &local, &copy, &work, 100).unwrap();
+    common::write_zip(&copy.join("gamedata/units.scd"), &[("units/t1.dds", common::noise(99, 120_000)), ("units/u1.bp", common::noise(7, 3_000))]);
+    std::fs::remove_dir_all(work.join("store")).unwrap();
+    assert!(err_text(install(&w, &local, &copy, &work, 101)).contains("changed since it was indexed"));
+
+    // a hostile manifest cannot write outside the tree, even with --insecure
+    let evil = w.root.join("evil-repo");
+    std::fs::create_dir_all(evil.join("manifests")).unwrap();
+    let mut m = manifest(&w, 100);
+    m.entries[0].path = "../../../escaped.txt".into();
+    std::fs::write(evil.join("manifests/100.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    let o = InstallOptions { retail_root: &w.steam, work: &w.work("evil"), version: 100, cache_mb: 0, rescan: false, root_key: None };
+    assert!(err_text(client::install(&Repo::Local(evil), &o)).contains("bad entry path"));
+    assert!(!w.root.join("escaped.txt").exists());
+}
+
+#[test]
+fn compliance_gate_blocks_leaking_recipes() {
+    let w = World::new("gate");
+    // the GOG recipe of lua/ui/lobby.lua must carry ~1 KB of Steam-only bytes
+    let mut strict = w.publish_config(&[100]);
+    strict.gate.max_leak = 256;
+    assert!(err_text(publish::publish(&w.inputs, &w.repo, &strict)).contains("compliance gate failed"));
+    let report = std::fs::read_to_string(&strict.gate.report).unwrap();
+    assert!(report.lines().any(|l| l.starts_with("lua/ui/lobby.lua,") && l.ends_with(",true")), "{report}");
+
+    strict.gate.allow_violations = true;
+    let r = publish::publish(&w.inputs, &w.repo, &strict).unwrap();
+    assert!(r.recipes_dropped >= 1);
+    assert!(r.uncovered.iter().any(|u| u.starts_with("lua/ui/lobby.lua") && u.ends_with("(edition 1)")), "{:?}", r.uncovered);
+    // GOG then has no recipe for the lobby and must fail with a clear message instead of leaking
+    let e = err_text(install(&w, &Repo::Local(w.repo.clone()), &w.gog, &w.work("gog"), 100));
+    assert!(e.contains("no usable recipe"), "{e}");
+    install(&w, &Repo::Local(w.repo.clone()), &w.steam, &w.work("steam"), 100).unwrap();
+
+    let mut off = w.publish_config(&[100]);
+    off.gate.enabled = false;
+    assert_eq!(publish::publish(&w.inputs, &w.repo, &off).unwrap().recipes_dropped, 0);
+}
+
+#[test]
+fn push_and_http_transports() {
+    let w = World::new("transport");
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100, 101])).unwrap();
+    let mirror = w.root.join("mirror");
+    let first = push(&w.repo, &Repo::Local(mirror.clone())).unwrap();
+    assert!(first.uploaded > 0);
+    let second = push(&w.repo, &Repo::Local(mirror.clone())).unwrap();
+    assert_eq!((second.uploaded, second.skipped), (0, first.uploaded));
+
+    let base = serve(mirror);
+    let repo = Repo::parse(&base, &deltaforge_nx::repo::transport::Opts { s3_endpoint: None, s3_region: None }).unwrap();
+    for (name, retail) in w.editions() {
+        let work = w.work(name);
+        install(&w, &repo, retail, &work, 100).unwrap();
+        install(&w, &repo, retail, &work, 101).unwrap();
+        assert_verified(&w, retail, &work, 101);
+    }
+    assert!(err_text(install(&w, &repo, &w.steam, &w.work("x"), 999)).contains("not published"));
+}
+
+#[test]
+fn command_line_end_to_end() {
+    let w = World::new("cli");
+    let i = &w.inputs;
+    let input_args = |v: &mut Vec<String>| {
+        for (k, p) in [("--dir", &i.legacy_dir), ("--files-csv", &i.files_csv), ("--logical-csv", &i.logical_csv), ("--derived", &i.derived_csv)] {
+            v.extend([k.to_string(), p.display().to_string()]);
+        }
+        for (b, r) in i.baselines.iter().zip(&i.roots) {
+            v.extend(["--baseline".into(), b.display().to_string(), "--roots".into(), r.display().to_string()]);
+        }
+    };
+    let s = |p: &PathBuf| p.display().to_string();
+    let mut publish = vec!["publish".into(), "--repo".into(), s(&w.repo), "--versions".into(), "100,101".into(), "--level".into(), "3".into(), "--sign-key".into(), s(&w.keys.join("release.key")), "--leak-report".into(), s(&w.root.join("gate.csv"))];
+    input_args(&mut publish);
+    run_cli(&publish, true);
+    let work = s(&w.work("cli"));
+    run_cli(&["install", "--repo", &s(&w.repo), "--retail", &s(&w.gog), "--work", &work, "--version", "101"].map(String::from), false); // no --pubkey
+    run_cli(&["install", "--repo", &s(&w.repo), "--pubkey", &s(&w.keys.join("root.pub")), "--retail", &s(&w.gog), "--work", &work, "--version", "101"].map(String::from), true);
+    let mut verify = ["verify", "--retail", &s(&w.gog), "--work", &work, "--version", "101"].map(String::from).to_vec();
+    input_args(&mut verify);
+    run_cli(&verify, true);
+}
+
+fn run_cli(args: &[String], expect_ok: bool) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_deltaforge-nx")).args(args).env_remove("DFNX_LEGACY_DIR").env_remove("DFNX_BASELINES").env_remove("DFNX_ROOTS").output().unwrap();
+    assert_eq!(out.status.success(), expect_ok, "{args:?}\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    for e in walkdir::WalkDir::new(from).into_iter().map(|e| e.unwrap()).filter(|e| e.file_type().is_file()) {
+        let dst = to.join(e.path().strip_prefix(from).unwrap());
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(e.path(), dst).unwrap();
+    }
+}
+
+/// Minimal static HTTP/1.1 server (GET/HEAD, keep-alive) on a free port; returns its base URL.
+fn serve(root: PathBuf) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let (mut clen, mut h) = (0usize, String::new());
+                    while r.read_line(&mut h).unwrap_or(0) > 2 {
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            clen = v.trim().parse().unwrap_or(0);
+                        }
+                        h.clear();
+                    }
+                    let mut body = vec![0u8; clen];
+                    let _ = r.read_exact(&mut body);
+                    let mut parts = line.split_whitespace();
+                    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
+                    let file = (!path.contains("..")).then(|| root.join(path.trim_start_matches('/'))).and_then(|p| std::fs::read(p).ok());
+                    let _ = match file {
+                        Some(b) => {
+                            let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", b.len());
+                            if method == "GET" {
+                                w.write_all(&b)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => write!(w, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                    };
+                }
+            });
+        }
+    });
+    base
+}

@@ -6,19 +6,22 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::compliance::{build_index, covered, source_set, windows, Index};
-use crate::faf::{build, Class, Item, Model};
-use crate::simulate::{load_extra, read_zip_entry};
+use crate::leak::{build_index, covered, source_set, windows, Index};
+use crate::legacy::Inputs;
+use crate::legacy::history::{Class, Item, Model};
+use crate::legacy::derived::load as load_extra;
+use crate::util::read_zip_entry;
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, out: &Path, mdiv: u64) -> Result<()> {
-    crate::compliance::check_mdiv(mdiv)?;
+pub fn run(inp: &Inputs, out: &Path, mdiv: u64) -> Result<()> {
+    let Inputs { legacy_dir: dir, baselines, roots, derived_csv, .. } = inp;
+    crate::leak::check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let Index { keys, ids: _, srcs: _, editions } = build_index(baselines, roots, mdiv)?;
     let extra = load_extra(derived_csv)?;
-    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
-    let manifests = crate::manifest::resolve(&rows, &parts, &id_names);
+    let Model { rows, parts, id_names, .. } = inp.model(false)?;
+    let manifests = crate::analysis::manifest::resolve(&rows, &parts, &id_names);
     let mut seen: HashSet<(u32, (u32, u64))> = HashSet::new();
     let mut targets: Vec<(Item, usize, u32)> = vec![];
     for (v, items) in &manifests {

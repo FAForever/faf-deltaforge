@@ -3,46 +3,16 @@
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::faf::{build, Model};
-use crate::inventory::Entry;
+use crate::legacy::history::Model;
+use crate::legacy::Inputs;
+use crate::legacy::mount::{nx2_whitelist, scd_whitelist};
+use crate::legacy::retail::Entry;
 
-pub(crate) fn scd_whitelist(text: &str) -> Option<HashSet<String>> {
-    let q = |l: &str| -> Vec<String> { l.split('"').skip(1).step_by(2).map(|s| s.to_lowercase()).collect() };
-    if text.contains("allowedAssetsScd") {
-        let mut s = HashSet::new();
-        for l in text.lines() {
-            let t = l.trim_start();
-            if t.starts_with("allowedAssetsScd[") && t.contains("= true") {
-                s.extend(q(t));
-            }
-        }
-        return Some(s);
-    }
-    if let Some(i) = text.find("whitelist =") {
-        let rest = &text[i..];
-        let end = rest.find('}')?;
-        return Some(rest[..end].lines().flat_map(q).collect());
-    }
-    None
-}
-
-pub(crate) fn nx2_whitelist(text: &str) -> Option<HashSet<String>> {
-    let q = |l: &str| -> Vec<String> { l.split('"').skip(1).step_by(2).map(|s| s.to_lowercase()).collect() };
-    if text.contains("allowedAssetsNxy") {
-        return Some(text.lines().map(|l| l.trim_start()).filter(|t| t.starts_with("allowedAssetsNxy[") && t.contains("= true")).flat_map(&q).collect());
-    }
-    if let Some(i) = text.find("whitelist =") {
-        let rest = &text[i..];
-        let end = rest.find('}')?;
-        return Some(rest[..end].lines().flat_map(q).collect());
-    }
-    None
-}
-
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], out: &Path) -> Result<()> {
-    let Model { rows, logical, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
+pub fn run(inp: &Inputs, out: &Path) -> Result<()> {
+    let Inputs { legacy_dir: dir, baselines, .. } = inp;
+    let Model { rows, logical, parts, id_names, .. } = inp.model(false)?;
     // Steam retail entries per gamedata archive
     let mut arch: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
     for l in std::io::BufReader::new(std::fs::File::open(&baselines[0])?).lines() {

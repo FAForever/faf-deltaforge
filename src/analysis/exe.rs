@@ -7,10 +7,11 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::compliance::{build_index, covered, windows};
-use crate::simulate::zpatch;
+use crate::leak::{build_index, covered, windows};
+use crate::legacy::Inputs;
+use crate::codec::zstd_size as zpatch;
 
 fn bsdiff(src: &[u8], dst: &[u8]) -> Result<usize> {
     let mut out = Vec::new();
@@ -23,7 +24,8 @@ fn med(v: &mut [usize]) -> (usize, usize, usize) {
     (v[0], v[v.len() / 2], v[v.len() - 1])
 }
 
-pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, level: i32, mdiv: u64) -> Result<()> {
+pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
+    let Inputs { legacy_dir: dir, files_csv, baselines, roots, .. } = inp;
     // builds of logical file 1, ordered by version
     let mut builds: Vec<(u32, String, String)> = vec![];
     for l in std::io::BufRead::lines(BufReader::new(File::open(files_csv)?)) {
@@ -47,7 +49,7 @@ pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf
     let srcs: Vec<Vec<u8>> = roots.iter().map(|r| std::fs::read(r.join("bin/SupremeCommander.exe"))).collect::<std::io::Result<_>>()?;
     eprintln!("{} exe builds; sources: {:?} bytes; indexing retail ...", data.len(), srcs.iter().map(|s| s.len()).collect::<Vec<_>>());
     let idx = build_index(baselines, roots, mdiv)?;
-    crate::compliance::check_mdiv(mdiv)?;
+    crate::leak::check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let src_sets: Vec<HashSet<u64>> = srcs
         .iter()

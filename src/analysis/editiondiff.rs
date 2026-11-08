@@ -4,11 +4,14 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
 
-use crate::faf::{build, Class, Item, Model};
-use crate::inventory::Entry;
-use crate::simulate::{load_extra, read_zip_entry, read_zip_idx, zpatch};
+use crate::legacy::history::{Class, Item, Model};
+use crate::legacy::Inputs;
+use crate::legacy::retail::Entry;
+use crate::legacy::derived::load as load_extra;
+use crate::util::read_zip_entry;
+use crate::util::read_zip_idx;
+use crate::codec::zstd_size as zpatch;
 
 const DIFFERING: [&str; 6] = [
     "lua/ui/lobby/gamecreate.lua",
@@ -19,9 +22,10 @@ const DIFFERING: [&str; 6] = [
     "lua/ui/menus/main.lua",
 ];
 
-pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, level: i32) -> Result<()> {
-    let Model { rows, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
-    let manifests = crate::manifest::resolve(&rows, &parts, &id_names);
+pub fn run(inp: &Inputs, level: i32) -> Result<()> {
+    let Inputs { legacy_dir: dir, baselines, roots, derived_csv, .. } = inp;
+    let Model { rows, parts, id_names, .. } = inp.model(false)?;
+    let manifests = crate::analysis::manifest::resolve(&rows, &parts, &id_names);
     let extra = load_extra(derived_csv)?;
     let mut by_path: Vec<HashMap<String, (String, String)>> = vec![];
     for b in baselines {

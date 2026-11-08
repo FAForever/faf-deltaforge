@@ -50,17 +50,9 @@ against content the client already has. Original content stays local; nothing ge
   HDiffPatch bindings, blake3. `bsdiff` CLI is not installed; `zstd` CLI is.
 
 ## Status / commands
-Done (Phase 1): `deltaforge-nx scan-retail <root> -o out/x.jsonl` (loose files + every
-zip/scd entry, sha256 of uncompressed content, ~2 s per install) and
-`deltaforge-nx diff-retail a.jsonl b.jsonl`. `out/` holds steam.jsonl and gog.jsonl.
-
-Next (Phase 2, `scan-faf`): parse the CSVs, resolve manifests for every version 1..3840 with the
-rule above, hash entries of all legacy zips (verify MD5s), classify each entry vs the retail
-baseline (identical / derived / FAF-authored), report overlay size per version, change
-frequency per file and "retroactive copies" (originals appearing in later versions); also check
-whether any FAF version needs to hide a retail file (design item 4.11-2). Then Phase 3
-(`simulate`: zstd / bsdiff / HDiffPatch, keyframe thresholds, compliance check, download-size
-scenarios per edition).
-
-Naming: project and crate are called `deltaforge-nx`. Nothing is committed yet (git repo exists
-via cargo init, user decides when to commit).
+Phases 1-3 (measurements) and the prototype (publish / push / install / verify, signing, S3/HTTP) are
+done; results and open items are in DESIGN-NEXT.md, the command list in README.md. Code map: module
+docs in `src/lib.rs` (library: legacy, repo, publish, client, verify, analysis; `src/main.rs` is only
+the CLI). Tests: `cargo test --release` (unit tests + end to end on a synthetic game in `tests/`, no
+retail content needed, ~3 s); `scripts/e2e-real.sh` runs the same cycle on the real inputs. Keep the
+synthetic world (`tests/common/mod.rs`) covering every recipe kind when adding features.

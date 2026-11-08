@@ -360,7 +360,7 @@ multi-hop chains in the client (not done), so the leak in the repository is far 
 design intends. Hard disk note: the verify loops exhausted inodes (6.06 M) with many hard-linked
 trees; `install` keeps one tree per version by design, so a client should prune old trees.
 
-Multi-hop chains (client `Resolver` in `src/proto.rs`): the client treats contents as nodes of a
+Multi-hop chains (client `Resolver` in `src/client/resolver.rs`): the client treats contents as nodes of a
 recipe graph. A source is free if the client holds it (retail or store); otherwise it has to be built
 by its own recipe. It computes the cheapest download over all chains (memoised, cycle-safe), builds
 intermediate contents in memory only and stores just the final content, so a 197-build exe chain does
@@ -380,7 +380,7 @@ is chain-aware for the exe. Not done: chains for overlay content (e.g. previous-
 whose previous content the client does not hold), parallel duplicate work when an entry's source is
 another entry that is not stored yet.
 
-Signing (`src/sign.rs`, Ed25519): two levels. A root key (offline; its public key is given to the
+Signing (`src/repo/sign.rs`, Ed25519): two levels. A root key (offline; its public key is given to the
 client with `--pubkey`) signs `keys.json`, the list of release public keys that may sign, with repo
 id and expiry (`delegate`). A release key signs `index.json`: repo id, sequence (unix seconds at
 publish), issued/expires, and the SHA-256 and size of every published manifest (`publish --sign-key`;
@@ -401,7 +401,7 @@ must ship with the client; a compromised publisher is out of scope. Not done: ro
 (a new root needs a new client), threshold signatures, signing of the legacy unsigned `--insecure`
 path.
 
-Transport (`src/remote.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
+Transport (`src/repo/transport.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
 `s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
 Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and
 `blobs/<hex>`, so any static host or CDN works. S3 requests are signed with AWS Signature V4 when
@@ -419,7 +419,7 @@ size per version).
 Review (2026-11-08), fixes in the prototype:
 - **Version 3832 was wrong in every earlier repository.** `updates_faf_files.csv` has two rows for
   fileId 18 / 3832: `projectiles_3832.nx2` (row 2657, not a zip) and `projectiles.3832.nx2`
-  (row 2658). `proto::current_rows` kept the first on the tie, the broken part had no items and
+  (row 2658). `current_rows` (then in `proto.rs`) kept the first on the tie, the broken part had no items and
   was dropped, so 3832 shipped **0 projectile entries** (`work/repo-chainall`, `work/repo-signed`).
   `verify` shares `plan()`, so the "197/197 byte-identical" result above did not catch it. Now
   `faf::read_rows` keeps the highest row id per (fileId, version) for every resolver, and `plan()`
