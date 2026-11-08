@@ -319,7 +319,9 @@ install once, picks the cheapest recipe whose sources it holds, verifies blob an
 hashes, fills a content store and hard-links a tree per version (`trees/V/`, `mounts.json`).
 It never modifies retail and never falls back to a full download of derived content (error:
 "verify your game files"). Cache: least recently used store content that the current version does
-not use is evicted above `--cache-mb`. `verify` rebuilds the engine-visible file set straight from
+not use is evicted above `--cache-mb` (default 3 GB since the review; one version needs ~1.7 GB, the
+full history ~5 GB; contents still hard-linked from a kept tree are skipped, evicting them would
+free no disk space). `verify` rebuilds the engine-visible file set straight from
 the legacy zips and compares every path's hash, plus the exe.
 
 Results (`out/proto_*.txt`; Steam and GOG installs, versions 3689..3840): every checked version

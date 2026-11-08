@@ -15,6 +15,18 @@ use std::time::SystemTime;
 
 use crate::util::{content_hash, hash_hex, write_atomic};
 
+/// Whether another directory entry (a tree) links the same file. Without hard links (other platforms, or
+/// the copy fallback) trees hold copies, and evicting the store file does free its space.
+#[cfg(unix)]
+fn linked_from_a_tree(md: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(md) > 1
+}
+
+#[cfg(not(unix))]
+fn linked_from_a_tree(_md: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Exclusive lock on a work directory (released on drop).
 pub struct WorkLock(#[allow(dead_code)] File);
 
@@ -89,14 +101,15 @@ impl Store {
     }
 
     /// Evict least recently used contents not in `keep` until the store is at most `limit` bytes.
-    /// Returns (files, bytes) evicted.
+    /// Contents still hard-linked from a remaining tree are not evicted: removing them would free no disk
+    /// space and would force a download when switching back to that version. Returns (files, bytes).
     pub fn evict(&self, keep: &HashSet<&str>, limit: u64) -> Result<(usize, u64)> {
         let mut files: Vec<(SystemTime, u64, PathBuf, bool)> = vec![];
         for f in std::fs::read_dir(&self.dir)? {
             let f = f?;
             let md = f.metadata()?;
             let name = f.file_name().to_string_lossy().into_owned();
-            files.push((md.modified()?, md.len(), f.path(), keep.contains(name.as_str())));
+            files.push((md.modified()?, md.len(), f.path(), keep.contains(name.as_str()) || linked_from_a_tree(&md)));
         }
         let mut cur: u64 = files.iter().map(|f| f.1).sum();
         let mut evicted = (0usize, 0u64);
@@ -140,6 +153,14 @@ mod tests {
         s.put(&hb, &b).unwrap();
         // limit 4 bytes, keep b: a is evicted although it is newer
         let keep: HashSet<&str> = HashSet::from([hash_hex(&hb)]);
+        #[cfg(unix)]
+        {
+            // ... unless a tree still links it: evicting would free nothing
+            let tree = w.join("tree-a");
+            std::fs::hard_link(s.path(&ha), &tree).unwrap();
+            assert_eq!(s.evict(&keep, 4).unwrap(), (0, 0));
+            std::fs::remove_file(tree).unwrap();
+        }
         assert_eq!(s.evict(&keep, 4).unwrap(), (1, 4));
         assert!(s.exists(&hb) && !s.exists(&ha));
         std::fs::remove_dir_all(&w).unwrap();

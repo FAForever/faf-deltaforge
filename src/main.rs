@@ -168,8 +168,9 @@ enum Cmd {
         work: PathBuf,
         #[arg(long)]
         version: u32,
-        /// Content store limit in MB (0 = unlimited); least recently used unused content is evicted
-        #[arg(long, default_value_t = 0)]
+        /// Content store limit in MB (0 = unlimited); least recently used content that neither the
+        /// current version nor a kept tree uses is evicted
+        #[arg(long, default_value_t = 3072)]
         cache_mb: u64,
         /// Keep the trees of this many most recently installed versions (0 = all); pruned trees are
         /// rebuilt from the store without downloads

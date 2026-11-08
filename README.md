@@ -119,7 +119,8 @@ a reader never sees a manifest whose blobs are missing. Re-running it is cheap.
    it atomically into `<work>/store/<hex>`.
 5. Hard-links `<work>/trees/<version>/<path>` from the store and writes `mounts.json`.
 6. Evicts the least recently used store content that the current version does not need once the store
-   exceeds `--cache-mb` (0 = unlimited). Trees of all but the `--keep-trees` (default 3) most recently
+   exceeds `--cache-mb` (default 3072 = 3 GB, 0 = unlimited; one version's store is ~1.7 GB, the full
+   history ~5 GB). Contents a kept tree still links are never evicted (that would free no space). Trees of all but the `--keep-trees` (default 3) most recently
    installed versions are removed; their files stay in the store, so going back rebuilds the tree
    without downloads. The last 8 manifests used are kept as bases for manifest deltas and reinstalls.
 

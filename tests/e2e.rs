@@ -270,9 +270,14 @@ fn client_handles_damage_and_hostile_input() {
     install(&w, &local, &w.steam, &work, 101).unwrap();
     assert_verified(&w, &w.steam, &work, 101);
 
-    // the cache limit evicts contents the current version does not use
-    let r = install_with(&w, &local, &w.steam, &work, 101, 1).unwrap();
-    assert!(r.evicted.0 >= 1, "{r:?}");
+    // the cache limit evicts nothing a kept tree still links (tree 100 is kept: 0 = keep all) ...
+    let key = w.root_key();
+    let o = |keep_trees| InstallOptions { retail_root: &w.steam, work: &work, version: 101, cache_mb: 1, rescan: false, keep_trees, root_key: Some(&key) };
+    assert_eq!(client::install(&local, &o(0)).unwrap().evicted.0, 0);
+    // ... and evicts the contents only version 100 used once its tree is pruned
+    let r = client::install(&local, &o(1)).unwrap();
+    assert_eq!(r.trees_pruned, [100]);
+    assert!(r.evicted.0 >= 2, "a.lua and the exe of 100: {r:?}");
     assert_verified(&w, &w.steam, &work, 101);
 
     // retail changed after it was indexed
