@@ -24,7 +24,6 @@ struct Rec {
 
 struct PathRes {
     keys: Vec<(u32, u64)>,
-    size: Vec<usize>,
     copy: Vec<bool>,
     recs: Vec<Vec<Rec>>, // per policy
     rev: Vec<Option<usize>>, // patch of content j from the next non-copy content (reverse hop)
@@ -77,7 +76,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                     bytes.push(read_zip_idx(&dir.join(&rows[*ri].name), it.zidx)?);
                     let mut d = vec![];
                     if it.class == Class::Modified {
-                        let (f, e) = &by_path[path];
+                        let (f, e) = by_path.get(path).ok_or_else(|| anyhow::anyhow!("modified {path} has no baseline entry"))?;
                         d = read_zip_entry(&roots[0].join(f), e)?;
                     }
                     for (ed, f, e) in extra.get(&(path.clone(), it.crc, it.size)).map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -144,7 +143,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                     }
                     next = Some(j);
                 }
-                Ok(PathRes { rev, keys: chain.iter().map(|(i, _)| (i.crc, i.size)).collect(), size: chain.iter().map(|(i, _)| i.size as usize).collect(), copy, recs: recs_all })
+                Ok(PathRes { rev, keys: chain.iter().map(|(i, _)| (i.crc, i.size)).collect(), copy, recs: recs_all })
             })();
             match r {
                 Ok(v) => Some((*pid, v)),
@@ -157,6 +156,11 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         })
         .collect();
     let res: HashMap<u32, PathRes> = results.into_iter().collect();
+    // the cost model below needs every path; a partial result would panic or silently undercount
+    let n_err = errs.load(std::sync::atomic::Ordering::Relaxed);
+    if n_err > 0 {
+        anyhow::bail!("{n_err} paths failed (see above); no report");
+    }
 
     let mb = |b: usize| b as f64 / 1048576.0;
     let idx_of: Vec<HashMap<u32, (u32, u64)>> = manifests.iter().map(|(_, it)| it.iter().map(|(i, _)| (i.path, (i.crc, i.size))).collect()).collect();
@@ -201,6 +205,11 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
             let mut best = rec.base;
             if let Some((k, ks)) = rec.key {
                 best = best.min(r.recs[pi][k].base + ks); // 2 hops: keyframe via retail/full, then patch
+            }
+            if let Some((p, ps)) = rec.prev {
+                if r.recs[pi][p].is_key {
+                    best = best.min(r.recs[pi][p].base + ps); // same 2 hops when the keyframe is the previous content
+                }
             }
             if let Some(h) = have {
                 let ai = r.keys.iter().position(|k| *k == h).unwrap();
@@ -288,6 +297,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
     println!("\n== age curve: client holds version V; latest = {} ({}) ==", manifests[last].0, date_of(last));
     println!("{:>7} {:>11} {:>8} | {:>12} {:>14} {:>12}", "V", "date", "behind", "update->latest", "replay of V", "fresh V");
     let mut shown = vec![];
+    #[allow(clippy::needless_range_loop)] // mi is a version index used by cost(), not just for manifests[mi]
     for mi in first..n {
         let (up, rp, fr) = (mb(cost(0, Some(mi), last)), mb(cost(0, Some(last), mi)), mb(cost(0, None, mi)));
         writeln!(w, "{},{},{},{up:.2},{rp:.2},{fr:.2}", manifests[mi].0, date_of(mi), last - mi)?;

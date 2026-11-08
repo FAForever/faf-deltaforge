@@ -18,7 +18,9 @@ against content the client already has. Original content stays local; nothing ge
   `bin` or `gamedata`) and `data/updates_faf_files.csv` (`row,fileId,version,name,md5,obsolete`,
   2252 rows, versions 1..3840). Newer than the Feb 2021 DB dump in `~/faf/faf-db-dump/dump.sql`
   (1452 rows); schema in `~/faf/db/migrations/V107__baseline_schema.sql`. MD5s allow verifying
-  the files on disk.
+  the files on disk. Two rows can share (fileId, version): fileId 18 / 3832 has a broken
+  `projectiles_3832.nx2` (row 2657, not a zip) and the real `projectiles.3832.nx2` (row 2658);
+  `faf::read_rows` keeps the highest row id.
 - fa repo clone: `~/faf/fa` (6082 commits). The `shipped` files are the source of truth, not git.
 - Machine: 16 cores, 31 GB RAM, 512 GB free.
 

@@ -4,7 +4,7 @@
 //! what a patch would have to carry as literals (lower bound; detection needs runs of ~200 B).
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,7 @@ use crate::faf::{build, Class, Item, Model};
 use crate::simulate::{load_extra, read_zip_entry};
 
 pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, out: &Path, mdiv: u64) -> Result<()> {
+    crate::compliance::check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let Index { keys, ids: _, srcs: _, editions } = build_index(baselines, roots, mdiv)?;
     let extra = load_extra(derived_csv)?;

@@ -25,13 +25,13 @@ fn whitelist(text: &str) -> Option<HashSet<String>> {
     if let Some(i) = text.find("whitelist =") {
         let rest = &text[i..];
         let end = rest.find('}')?;
-        return Some(rest[..end].lines().flat_map(|l| q(l)).collect());
+        return Some(rest[..end].lines().flat_map(q).collect());
     }
     None
 }
 
 pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], out: &Path) -> Result<()> {
-    let Model { rows, logical, parts, id_names, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
+    let Model { rows, logical, parts, .. } = build(dir, files_csv, logical_csv, baselines, false)?;
     let mut by_version: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         by_version.entry(r.version).or_default().push(i);
@@ -52,7 +52,12 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         let wl = match current.get(&2) {
             Some(&ri) => {
                 let n = rows[ri].name.clone();
-                init_cache.entry(n.clone()).or_insert_with(|| std::fs::read_to_string(dir.join(&n)).ok().and_then(|t| whitelist(&t))).clone()
+                if !init_cache.contains_key(&n) {
+                    // an unreadable init must not silently mean "mount everything"
+                    let t = anyhow::Context::with_context(std::fs::read_to_string(dir.join(&n)), || format!("init file {n}"))?;
+                    init_cache.insert(n.clone(), whitelist(&t));
+                }
+                init_cache[&n].clone()
             }
             None => last_wl.clone(),
         };
@@ -60,11 +65,11 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         // parts with items, in engine order (sorted logical name; lowercase)
         let mut ps: Vec<(String, usize)> = current
             .iter()
-            .filter(|(fid, ri)| !parts[**ri].items.is_empty() && logical.get(fid).map_or(false, |n| n.ends_with(".nx2") || n.ends_with(".faf")))
+            .filter(|(fid, ri)| !parts[**ri].items.is_empty() && logical.get(fid).is_some_and(|n| n.ends_with(".nx2") || n.ends_with(".faf")))
             .map(|(fid, ri)| (logical[fid].to_lowercase(), *ri))
             .collect();
         ps.sort();
-        let mounted = |name: &str| !name.ends_with(".faf") && wl.as_ref().map_or(true, |s| s.contains(name));
+        let mounted = |name: &str| !name.ends_with(".faf") && wl.as_ref().is_none_or(|s| s.contains(name));
         let unm: Vec<String> = ps.iter().filter(|(n, _)| !mounted(n)).map(|(n, _)| n.clone()).collect();
         // cand[path] = [(part name, item)] in engine order
         let mut cand: HashMap<u32, Vec<(&str, Item, bool)>> = HashMap::new();
@@ -75,7 +80,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
             }
         }
         let (mut multi, mut diff, mut diffc, mut hidden, mut bytes, mut hbytes) = (0, 0, 0, 0, 0u64, 0u64);
-        for (_, c) in &cand {
+        for c in cand.values() {
             // old rule: highest fileId wins = last in fileId order; approximate through ps order of fileId
             if c.len() > 1 {
                 multi += 1;
@@ -86,7 +91,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                 let mut best: Option<(u32, Item)> = None;
                 for (n, it, _) in c {
                     let fid = *logical.iter().find(|(_, l)| l.to_lowercase() == *n).map(|(k, _)| k).unwrap();
-                    if best.map_or(true, |b| fid > b.0) {
+                    if best.is_none_or(|b| fid > b.0) {
                         best = Some((fid, *it));
                     }
                 }
@@ -117,7 +122,6 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
                 _ => {}
             }
         }
-        let _ = (Class::New, &id_names);
         nver += 1;
         if diffc > 0 {
             nver_diff += 1;

@@ -1,4 +1,6 @@
-//! deltaforge-nx: measurement test field. See ../BiReUS/DESIGN-NEXT.md
+//! deltaforge-nx: measurement test field and prototype. See DESIGN-NEXT.md
+// CLI entry points take many paths/options and the analyses use ad-hoc tuple types on purpose
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
 mod compliance;
 mod editiondiff;
 mod exe;

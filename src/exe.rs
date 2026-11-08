@@ -18,7 +18,7 @@ fn bsdiff(src: &[u8], dst: &[u8]) -> Result<usize> {
     Ok(out.len())
 }
 
-fn med(v: &mut Vec<usize>) -> (usize, usize, usize) {
+fn med(v: &mut [usize]) -> (usize, usize, usize) {
     v.sort();
     (v[0], v[v.len() / 2], v[v.len() - 1])
 }
@@ -47,6 +47,7 @@ pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf
     let srcs: Vec<Vec<u8>> = roots.iter().map(|r| std::fs::read(r.join("bin/SupremeCommander.exe"))).collect::<std::io::Result<_>>()?;
     eprintln!("{} exe builds; sources: {:?} bytes; indexing retail ...", data.len(), srcs.iter().map(|s| s.len()).collect::<Vec<_>>());
     let idx = build_index(baselines, roots, mdiv)?;
+    crate::compliance::check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let src_sets: Vec<HashSet<u64>> = srcs
         .iter()

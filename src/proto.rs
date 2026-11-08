@@ -53,6 +53,10 @@ pub struct Manifest {
     pub aux: Vec<MEntry>,
 }
 
+/// Upper bound for one content (the largest real one is the ~13 MB exe); protects the client from
+/// absurd allocations driven by a manifest.
+const MAX_CONTENT: u64 = 1 << 30;
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -61,6 +65,82 @@ fn sha(b: &[u8]) -> String {
 }
 fn hexpart(h: &str) -> &str {
     h.trim_start_matches("sha256:")
+}
+
+/// `sha256:` + 64 lowercase hex digits. Hashes become file names (store, blobs) and URL paths, so
+/// anything else is rejected before use.
+fn valid_hash(h: &str) -> bool {
+    h.strip_prefix("sha256:").is_some_and(|x| x.len() == 64 && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// A relative path with `/` separators that stays inside the directory it is joined to.
+fn valid_rel_path(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && !p.contains(':') && !p.contains('\0') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Write via a temporary file in the same directory and rename, so readers and crashes never leave a
+/// partial file under the final name.
+fn write_atomic(p: &Path, data: &[u8]) -> Result<()> {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let name = p.file_name().ok_or_else(|| anyhow!("{}: no file name", p.display()))?.to_string_lossy();
+    let tmp = p.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), N.fetch_add(1, Relaxed)));
+    std::fs::write(&tmp, data).with_context(|| tmp.display().to_string())?;
+    std::fs::rename(&tmp, p).with_context(|| p.display().to_string())?;
+    Ok(())
+}
+
+fn sha_file(p: &Path) -> Result<String> {
+    Ok(sha(&std::fs::read(p)?))
+}
+
+impl Manifest {
+    /// Structural checks before the client acts on a manifest: hashes, paths that stay inside the tree,
+    /// archive names that stay inside gamedata/, recipes whose shape fits their codec, sane sizes.
+    fn validate(&self) -> Result<()> {
+        for a in &self.mounted_retail {
+            if !valid_rel_path(a) || a.contains('/') {
+                bail!("manifest: bad retail archive name {a:?}");
+            }
+        }
+        let mut paths: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
+            if !valid_rel_path(&e.path) || e.path == "mounts.json" {
+                bail!("manifest: bad entry path {:?}", e.path);
+            }
+            if !paths.insert(&e.path) {
+                bail!("manifest: duplicate entry path {:?}", e.path);
+            }
+        }
+        for e in self.entries.iter().chain(&self.aux) {
+            if !valid_hash(&e.hash) {
+                bail!("manifest: bad hash {:?} for {}", e.hash, e.path);
+            }
+            if e.size > MAX_CONTENT {
+                bail!("manifest: {} is {} bytes, over the {} limit", e.path, e.size, MAX_CONTENT);
+            }
+            for r in &e.recipes {
+                if let Some(s) = r.sources.iter().find(|s| !valid_hash(s)) {
+                    bail!("manifest: bad source hash {s:?} for {}", e.path);
+                }
+                if let Some(b) = &r.blob {
+                    if !valid_hash(b) {
+                        bail!("manifest: bad blob hash {b:?} for {}", e.path);
+                    }
+                }
+                let ok = match r.codec.as_str() {
+                    "copy" => r.sources.len() == 1 && r.blob.is_none(),
+                    "zstd" => r.sources.is_empty() && r.blob.is_some(),
+                    "zstd-patch" => !r.sources.is_empty() && r.blob.is_some(),
+                    "bsdiff" => r.sources.len() == 1 && r.blob.is_some(),
+                    _ => true, // unknown codecs are skipped by the resolver (forward compatibility)
+                };
+                if !ok {
+                    bail!("manifest: malformed {} recipe for {}", r.codec, e.path);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn bsdiff_bytes(src: &[u8], dst: &[u8]) -> Result<Vec<u8>> {
@@ -89,31 +169,44 @@ struct Plan {
 fn current_rows(model: &Model, v: u32) -> BTreeMap<u32, usize> {
     let mut cur: BTreeMap<u32, usize> = BTreeMap::new();
     for (i, r) in model.rows.iter().enumerate() {
-        if r.version <= v && cur.get(&r.file_id).map_or(true, |&j| model.rows[j].version < r.version) {
+        if r.version <= v && cur.get(&r.file_id).is_none_or(|&j| model.rows[j].version < r.version) {
             cur.insert(r.file_id, i);
         }
     }
     cur
 }
 
-fn plan(model: &Model, dir: &Path, v: u32, retail_scds: &[String]) -> (Plan, BTreeMap<u32, usize>) {
+fn plan(model: &Model, dir: &Path, v: u32, retail_scds: &[String]) -> Result<(Plan, BTreeMap<u32, usize>)> {
     let cur = current_rows(model, v);
-    let text = cur.get(&2).and_then(|&ri| std::fs::read_to_string(dir.join(&model.rows[ri].name)).ok()).unwrap_or_default();
+    // init_faf.lua (fileId 2) holds the mount whitelists; a version without one mounts everything, but a
+    // row whose file cannot be read must not silently become "mount everything"
+    let text = match cur.get(&2) {
+        Some(&ri) => {
+            let p = dir.join(&model.rows[ri].name);
+            std::fs::read_to_string(&p).with_context(|| format!("version {v}: init file {}", p.display()))?
+        }
+        None => String::new(),
+    };
     let (swl, nwl) = (scd_whitelist(&text), nx2_whitelist(&text));
-    let mut faf: Vec<(String, usize)> = cur
-        .iter()
-        .filter_map(|(fid, &ri)| {
-            let n = model.logical.get(fid)?.to_lowercase();
-            if !n.ends_with(".nx2") || model.parts[ri].items.is_empty() || nwl.as_ref().map_or(false, |s| !s.contains(&n)) {
-                return None;
-            }
-            Some((n, ri))
-        })
-        .collect();
+    let mut faf: Vec<(String, usize)> = vec![];
+    for (fid, &ri) in &cur {
+        let Some(n) = model.logical.get(fid).map(|n| n.to_lowercase()) else { continue };
+        if !n.ends_with(".nx2") || nwl.as_ref().is_some_and(|s| !s.contains(&n)) {
+            continue;
+        }
+        let part = &model.parts[ri];
+        // a mounted part that is missing or unreadable would silently vanish from the version
+        if !part.on_disk || !part.is_zip {
+            bail!("version {v}: mounted part {n} = {} is {}", model.rows[ri].name, if part.on_disk { "not a readable zip" } else { "missing" });
+        }
+        if !part.items.is_empty() {
+            faf.push((n, ri));
+        }
+    }
     faf.sort();
-    let mut scds: Vec<String> = retail_scds.iter().filter(|a| swl.as_ref().map_or(true, |s| s.contains(*a))).cloned().collect();
+    let mut scds: Vec<String> = retail_scds.iter().filter(|a| swl.as_ref().is_none_or(|s| s.contains(*a))).cloned().collect();
     scds.sort();
-    (Plan { faf, scds }, cur)
+    Ok((Plan { faf, scds }, cur))
 }
 
 // ---------------------------------------------------------------- retail index (per edition)
@@ -170,9 +263,15 @@ impl Retail {
         }
         m
     }
+    /// Content of a retail entry, checked against the indexed hash (the install may have changed since
+    /// it was indexed; unchecked bytes would end up in the content store under the wrong hash).
     fn read(&self, root: &Path, hash: &str) -> Result<Vec<u8>> {
         let e = &self.entries[*self.by_hash.get(hash).ok_or_else(|| anyhow!("retail content {hash} not found"))?];
-        read_loose_or_entry(root, &e.file, &e.entry)
+        let b = read_loose_or_entry(root, &e.file, &e.entry).with_context(|| format!("reading retail {}{}", e.file, e.entry.as_deref().map(|x| format!("::{x}")).unwrap_or_default()))?;
+        if sha(&b) != hash {
+            bail!("retail {}{} changed since it was indexed (rescan the install, or verify your game files)", e.file, e.entry.as_deref().map(|x| format!("::{x}")).unwrap_or_default());
+        }
+        Ok(b)
     }
 }
 
@@ -233,6 +332,20 @@ struct Gate {
 }
 
 pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], derived_csv: &Path, repo: &Path, versions: &[u32], level: i32, gc: &GateCfg, anchor_every: u32, sc: &SignCfg) -> Result<()> {
+    if gc.enabled && (gc.mdiv == 0 || !gc.mdiv.is_power_of_two()) {
+        bail!("--leak-mdiv must be a power of two, got {}", gc.mdiv);
+    }
+    if roots.len() != baselines.len() {
+        bail!("{} --roots for {} --baseline inventories; give one root per baseline, same order", roots.len(), baselines.len());
+    }
+    let signer = match &sc.key {
+        Some(kp) => {
+            let sk = crate::sign::load_signing_key(kp)?;
+            crate::sign::check_delegation(repo, &sk, &sc.repo_id)?;
+            Some(sk)
+        }
+        None => None,
+    };
     let gate: Option<Gate> = if gc.enabled {
         eprintln!("building retail window index for the compliance gate (1/{}) ...", gc.mdiv);
         let ix = crate::compliance::build_index(baselines, roots, gc.mdiv)?;
@@ -275,7 +388,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
     let mut vplans: Vec<VPlan> = vec![];
     let mut to_hash: HashMap<(u32, u64), (usize, u32)> = HashMap::new();
     for &v in &versions {
-        let (pl, cur) = plan(&model, dir, v, &all_scds);
+        let (pl, cur) = plan(&model, dir, v, &all_scds)?;
         let mut win: HashMap<u32, (Item, usize)> = HashMap::new();
         for (_, ri) in &pl.faf {
             for it in &model.parts[*ri].items {
@@ -349,7 +462,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
             ents.push((EXE_PATH.to_string(), h.clone(), size));
             if seen.insert((EXE_PATH.to_string(), h.clone())) {
                 let prev = last.get(EXE_PATH).filter(|(p, _)| *p != h).cloned();
-                let anchor = prev.is_none() || (anchor_every > 0 && n_exe % anchor_every as usize == 0);
+                let anchor = prev.is_none() || (anchor_every > 0 && n_exe.is_multiple_of(anchor_every as usize));
                 n_exe += 1;
                 jobs.push(Job { crc: 0, path: EXE_PATH.into(), hash: h.clone(), size, loc: Loc::File(name.clone()), exe: true, anchor, prev });
             }
@@ -367,8 +480,9 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
     let put = |data: &[u8]| -> Result<String> {
         let h = sha(data);
         let p = blob_dir.join(hexpart(&h));
+        // atomic: a crash mid-write must not leave a truncated blob that later runs skip as "exists"
         if !p.exists() {
-            std::fs::write(&p, data)?;
+            write_atomic(&p, data)?;
             blob_bytes.fetch_add(data.len() as u64, Relaxed);
         }
         Ok(h)
@@ -465,8 +579,8 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                             }
                             let mut tally: HashMap<String, usize> = HashMap::new();
                             for (_, m) in &unmatched {
-                                if let Ok(i) = g.keys.binary_search(m) {
-                                    let (ed, f, en) = &g.srcs[g.ids[i] as usize];
+                                if let Some(i) = crate::compliance::source_of(&g.keys, &g.ids, &g.srcs, *m, e) {
+                                    let (ed, f, en) = &g.srcs[i as usize];
                                     if let Some(h) = retail[*ed].by_loc.get(&(f.clone(), en.clone().unwrap_or_default())) {
                                         if r.by_hash.contains_key(h) && !l.contains(h) {
                                             *tally.entry(h.clone()).or_default() += 1;
@@ -511,7 +625,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                 }
             }
             let n = done.fetch_add(1, Relaxed) + 1;
-            if n % 2000 == 0 {
+            if n.is_multiple_of(2000) {
                 eprintln!("  {n}/{} jobs", jobs.len());
             }
             Ok(((j.path.clone(), j.hash.clone()), recipes))
@@ -580,8 +694,7 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
 
     // ---- pass 4: manifests
     let exe_size: HashMap<String, u64> = jobs.iter().filter(|j| j.exe).map(|j| (j.hash.clone(), j.size)).collect();
-    let mut index = vec![];
-    let mut signed_entries: std::collections::BTreeMap<String, crate::sign::IndexEntry> = Default::default();
+    let mut n_written = 0usize;
     for (vp, (v, ents)) in vplans.iter().zip(&entries_by_v) {
         let m = Manifest {
             format: 1,
@@ -610,24 +723,27 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
                 aux
             },
         };
-        let mb = serde_json::to_vec(&m)?;
-        std::fs::write(repo.join("manifests").join(format!("{v}.json")), &mb)?;
-        signed_entries.insert(v.to_string(), crate::sign::IndexEntry { sha256: crate::sign::sha_hex(&mb), size: mb.len() as u64 });
+        m.validate().with_context(|| format!("version {v}: publish produced an invalid manifest"))?;
+        write_atomic(&repo.join("manifests").join(format!("{v}.json")), &serde_json::to_vec(&m)?)?;
         println!("version {v}: {} entries, mounted retail {:?}", m.entries.len(), m.mounted_retail.len());
-        index.push(*v);
+        n_written += 1;
     }
-    match &sc.key {
-        Some(kp) => {
-            let sk = crate::sign::load_signing_key(kp)?;
-            let p = crate::sign::make_index(repo, &sk, &sc.repo_id, sc.valid_days, signed_entries)?;
+    // the index lists every manifest in the repository (earlier runs included), not just this run's
+    let listed = crate::sign::manifest_entries(repo)?;
+    let n_listed = listed.len();
+    match &signer {
+        Some(sk) => {
+            let p = crate::sign::make_index(repo, sk, &sc.repo_id, sc.valid_days, listed)?;
             println!("signed index.json: repo '{}', sequence {}, {} versions, valid {} days", p.repo_id, p.sequence, p.versions.len(), sc.valid_days);
         }
         None => {
-            std::fs::write(repo.join("index.json"), serde_json::to_vec(&index)?)?;
+            let mut vs: Vec<u32> = listed.keys().filter_map(|k| k.parse().ok()).collect();
+            vs.sort();
+            write_atomic(&repo.join("index.json"), &serde_json::to_vec(&vs)?)?;
             println!("index.json is UNSIGNED (no --sign-key); clients need --insecure");
         }
     }
-    println!("repository {}: {} versions, {:.1} MB of new blobs", repo.display(), index.len(), blob_bytes.load(Relaxed) as f64 / 1048576.0);
+    println!("repository {}: {n_written} versions written ({n_listed} listed), {:.1} MB of new blobs", repo.display(), blob_bytes.load(Relaxed) as f64 / 1048576.0);
     Ok(())
 }
 
@@ -637,13 +753,22 @@ pub fn publish(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pa
 fn load_retail_index(root: &Path, work: &Path, rescan: bool) -> Result<Retail> {
     std::fs::create_dir_all(work)?;
     let idx = work.join("retail_index.jsonl");
-    if rescan || !idx.exists() {
+    // the index belongs to one retail root; a work dir reused with another install is rescanned
+    let root_file = work.join("retail_index.root");
+    let root_s = std::fs::canonicalize(root).with_context(|| format!("retail root {}", root.display()))?.to_string_lossy().into_owned();
+    let same_root = std::fs::read_to_string(&root_file).is_ok_and(|r| r == root_s);
+    if rescan || !idx.exists() || !same_root {
         eprintln!("indexing retail install {} ...", root.display());
         let entries = crate::inventory::scan_entries(root)?;
-        let mut w = std::io::BufWriter::new(File::create(&idx)?);
-        for e in &entries {
-            writeln!(w, "{}", serde_json::to_string(e)?)?;
+        if !entries.iter().any(|e| e.entry.is_none() && e.file.eq_ignore_ascii_case("bin/SupremeCommander.exe")) {
+            bail!("{} does not look like a Forged Alliance install (no bin/SupremeCommander.exe)", root.display());
         }
+        let mut buf = vec![];
+        for e in &entries {
+            writeln!(buf, "{}", serde_json::to_string(e)?)?;
+        }
+        write_atomic(&idx, &buf)?;
+        write_atomic(&root_file, root_s.as_bytes())?;
     }
     Retail::load(&idx)
 }
@@ -654,6 +779,9 @@ fn decode_zstd(blob: &[u8], prefix: Option<&[u8]>, size: usize) -> Result<Vec<u8
     d.set_parameter(DParameter::WindowLogMax(31)).map_err(|e| anyhow!("{e}"))?;
     if let Some(p) = prefix {
         d.ref_prefix(p).map_err(|e| anyhow!("{e}"))?;
+    }
+    if size as u64 > MAX_CONTENT {
+        bail!("content size {size} over the limit");
     }
     let mut out = vec![0u8; size];
     let n = d.decompress(&mut out[..], blob).map_err(|e| anyhow!("zstd: {e}"))?;
@@ -684,28 +812,64 @@ impl<'a> Resolver<'a> {
     }
 
     /// Download size of the cheapest way to get `h` (0 if held). None if no chain reaches held content.
-    fn cost(&self, h: &str, memo: &mut HashMap<String, Option<u64>>, visiting: &mut HashSet<String>) -> Option<u64> {
+    /// The bool is true if the result was cut short by a cycle back to a node on the current path; such
+    /// a result depends on the path and must not be memoised (it may be wrong for other callers).
+    fn cost(&self, h: &str, memo: &mut HashMap<String, Option<u64>>, visiting: &mut HashSet<String>) -> (Option<u64>, bool) {
         if self.have(h) {
-            return Some(0);
+            return (Some(0), false);
         }
         if let Some(c) = memo.get(h) {
-            return *c;
+            return (*c, false);
         }
         if !visiting.insert(h.to_string()) {
-            return None; // cycle
+            return (None, true); // cycle
         }
-        let best = self.nodes.get(h).and_then(|n| n.recipes.iter().filter_map(|r| self.recipe_cost(r, memo, visiting)).min());
+        let (mut best, mut cut): (Option<u64>, bool) = (None, false);
+        if let Some(n) = self.nodes.get(h) {
+            for r in &n.recipes {
+                let (c, k) = self.recipe_cost(r, memo, visiting);
+                cut |= k;
+                if let Some(c) = c {
+                    best = Some(best.map_or(c, |b| b.min(c)));
+                }
+            }
+        }
         visiting.remove(h);
-        memo.insert(h.to_string(), best);
-        best
+        if !cut {
+            memo.insert(h.to_string(), best);
+        }
+        (best, cut)
     }
 
-    fn recipe_cost(&self, r: &Recipe, memo: &mut HashMap<String, Option<u64>>, visiting: &mut HashSet<String>) -> Option<u64> {
-        let mut c = r.blob_size;
-        for s in &r.sources {
-            c += self.cost(s, memo, visiting)?;
+    fn recipe_cost(&self, r: &Recipe, memo: &mut HashMap<String, Option<u64>>, visiting: &mut HashSet<String>) -> (Option<u64>, bool) {
+        if !matches!(r.codec.as_str(), "copy" | "zstd" | "zstd-patch" | "bsdiff") {
+            return (None, false); // codec this client does not know
         }
-        Some(c)
+        let (mut c, mut cut) = (r.blob_size, false);
+        for s in &r.sources {
+            let (x, k) = self.cost(s, memo, visiting);
+            cut |= k;
+            match x {
+                Some(x) => c = c.saturating_add(x),
+                None => return (None, cut),
+            }
+        }
+        (Some(c), cut)
+    }
+
+    /// Content of `h` from the store if present and intact; a corrupt store file is removed.
+    fn load_stored(&self, h: &str) -> Result<Option<Vec<u8>>> {
+        let sp = self.store.join(hexpart(h));
+        match std::fs::read(&sp) {
+            Ok(b) if sha(&b) == h => Ok(Some(b)),
+            Ok(_) => {
+                eprintln!("warning: store content {h} is corrupt, rebuilding it");
+                let _ = std::fs::remove_file(&sp);
+                Ok(None)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Build the content of `h` (verified). Intermediate contents stay in memory and are not stored.
@@ -714,18 +878,17 @@ impl<'a> Resolver<'a> {
     }
 
     fn produce_inner(&self, h: &str, path: &str, memo: &mut HashMap<String, Option<u64>>, top: bool) -> Result<Vec<u8>> {
-        let sp = self.store.join(hexpart(h));
-        if sp.exists() {
-            return Ok(std::fs::read(sp)?);
+        if let Some(b) = self.load_stored(h)? {
+            return Ok(b);
         }
         if self.retail.by_hash.contains_key(h) {
-            return self.retail.read(self.retail_root, h);
+            return self.retail.read(self.retail_root, h); // hash-checked
         }
         let node = self.nodes.get(h).ok_or_else(|| anyhow!("{path}: no usable recipe (content {h} unknown; verify your game files)"))?;
         let r = node
             .recipes
             .iter()
-            .filter_map(|r| self.recipe_cost(r, memo, &mut HashSet::new()).map(|c| (c, r)))
+            .filter_map(|r| self.recipe_cost(r, memo, &mut HashSet::from([h.to_string()])).0.map(|c| (c, r)))
             .min_by_key(|x| x.0)
             .map(|x| x.1)
             .ok_or_else(|| anyhow!("{path}: no usable recipe (missing source content; verify your game files)"))?;
@@ -735,7 +898,7 @@ impl<'a> Resolver<'a> {
         }
         let out = if r.codec == "copy" {
             self.n_copy.fetch_add(1, Relaxed);
-            srcs.swap_remove(0)
+            srcs.swap_remove(0) // validate() guarantees exactly one source
         } else {
             let bh = r.blob.as_ref().ok_or_else(|| anyhow!("recipe without blob"))?;
             let blob = self.repo.get(&format!("blobs/{}", hexpart(bh))).with_context(|| format!("blob {bh}"))?;
@@ -758,7 +921,7 @@ impl<'a> Resolver<'a> {
                 c => bail!("unknown codec {c}"),
             }
         };
-        if sha(&out) != h {
+        if out.len() as u64 != node.size || sha(&out) != h {
             bail!("{path}: result hash mismatch (codec {})", r.codec);
         }
         if !top {
@@ -770,6 +933,13 @@ impl<'a> Resolver<'a> {
 
 pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache_mb: u64, rescan: bool, root_pub: Option<&ed25519_dalek::VerifyingKey>) -> Result<()> {
     let t0 = std::time::Instant::now();
+    std::fs::create_dir_all(work)?;
+    // one install at a time per work dir (store, trees, trust state and eviction are shared)
+    let lock = File::create(work.join(".lock"))?;
+    if lock.try_lock().is_err() {
+        eprintln!("waiting for another install using {} ...", work.display());
+        lock.lock()?;
+    }
     let retail = load_retail_index(retail_root, work, rescan)?;
     let mbytes = repo.get(&format!("manifests/{version}.json")).with_context(|| format!("version {version} is not published in {}", repo.describe()))?;
     match root_pub {
@@ -787,12 +957,33 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
     if m.version != version {
         bail!("manifest says version {} but {version} was requested", m.version);
     }
+    m.validate().with_context(|| format!("manifest {version}.json rejected"))?;
     let store = work.join("store");
     std::fs::create_dir_all(&store)?;
+    // leftovers of an interrupted install (we hold the lock, so nobody else is writing)
+    for f in std::fs::read_dir(&store)? {
+        let f = f?;
+        if f.file_name().to_string_lossy().ends_with(".tmp") {
+            std::fs::remove_file(f.path())?;
+        }
+    }
     let (n_store, n_copy, n_dl) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let dl_bytes = AtomicU64::new(0);
     let n_hops = AtomicUsize::new(0);
-    let in_store = |h: &str, size: u64| store.join(hexpart(h)).metadata().map_or(false, |m| m.len() == size);
+    // a store file counts only if its content still matches (tree files are hard links into the store, so
+    // anything that writes to a tree writes to the store too); a damaged one is removed and rebuilt
+    let in_store = |h: &str, size: u64| -> bool {
+        let sp = store.join(hexpart(h));
+        match sp.metadata() {
+            Ok(md) if md.len() == size && sha_file(&sp).is_ok_and(|x| x == h) => true,
+            Ok(_) => {
+                eprintln!("warning: store content {h} is damaged, rebuilding it");
+                let _ = std::fs::remove_file(&sp);
+                false
+            }
+            Err(_) => false,
+        }
+    };
     // same content at several paths is fetched once
     let mut seen_h: HashSet<&String> = HashSet::new();
     let uniq: Vec<&MEntry> = m.entries.iter().filter(|e| seen_h.insert(&e.hash)).collect();
@@ -808,9 +999,7 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
         // cheapest way to build this content from what the client holds, possibly through intermediate
         // contents (recipe chains, e.g. earlier exe builds); only the final result is stored
         let out = ctx.produce(&e.hash, &e.path)?;
-        let tmp = store.join(format!("{}.tmp", hexpart(&e.hash)));
-        std::fs::write(&tmp, &out)?;
-        std::fs::rename(&tmp, &sp)?;
+        write_atomic(&sp, &out)?;
         Ok(())
     })?;
     // tree for this version (disposable): hard links into the content store
@@ -842,12 +1031,13 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
         files.push((md.modified()?, md.len(), f.path(), keep.contains(&name)));
     }
     let total: u64 = files.iter().map(|f| f.1).sum();
+    let limit = cache_mb.saturating_mul(1 << 20);
     let mut evicted = (0usize, 0u64);
-    if cache_mb > 0 && total > cache_mb << 20 {
+    if cache_mb > 0 && total > limit {
         files.sort_by_key(|f| f.0);
         let mut cur = total;
         for (_, sz, p, used) in &files {
-            if cur <= cache_mb << 20 {
+            if cur <= limit {
                 break;
             }
             if !used {
@@ -871,6 +1061,7 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
         evicted.0,
         evicted.1 as f64 / 1048576.0
     );
+    drop(lock);
     Ok(())
 }
 
@@ -881,7 +1072,7 @@ pub fn install(repo: &Repo, retail_root: &Path, work: &Path, version: u32, cache
 pub fn verify(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], retail_root: &Path, work: &Path, version: u32) -> Result<()> {
     let model = build(dir, files_csv, logical_csv, baselines, false)?;
     let retail = load_retail_index(retail_root, work, false)?;
-    let (pl, cur) = plan(&model, dir, version, &retail.scds);
+    let (pl, cur) = plan(&model, dir, version, &retail.scds)?;
     let tree = work.join("trees").join(version.to_string());
     // reference FAF winners
     let mut win: HashMap<u32, (Item, usize)> = HashMap::new();
@@ -967,7 +1158,11 @@ pub fn verify(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[Pat
 /// those already there), then manifests, then index.json, so a reader never sees a manifest without its blobs.
 pub fn push(from: &Path, to: &Repo) -> Result<()> {
     let list = |d: &str| -> Result<Vec<PathBuf>> { Ok(std::fs::read_dir(from.join(d))?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file()).collect()) };
-    let blobs = list("blobs")?;
+    // only finished blobs (named by their hash); temporary files of an interrupted publish stay behind
+    let blobs: Vec<PathBuf> = list("blobs")?.into_iter().filter(|p| p.file_name().is_some_and(|n| valid_hash(&format!("sha256:{}", n.to_string_lossy())))).collect();
+    if !from.join("index.json").exists() {
+        bail!("{}: no index.json, nothing published yet", from.display());
+    }
     let (up, skip, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0));
     eprintln!("pushing {} blobs to {} ...", blobs.len(), to.describe());
     blobs.par_iter().try_for_each(|p| -> Result<()> {
@@ -982,7 +1177,7 @@ pub fn push(from: &Path, to: &Repo) -> Result<()> {
         up.fetch_add(1, Relaxed);
         Ok(())
     })?;
-    for p in list("manifests")? {
+    for p in list("manifests")?.into_iter().filter(|p| p.extension().is_some_and(|x| x == "json") && !p.file_name().unwrap().to_string_lossy().starts_with('.')) {
         to.put(&format!("manifests/{}", p.file_name().unwrap().to_string_lossy()), &std::fs::read(&p)?)?;
     }
     if from.join("keys.json").exists() {
@@ -991,4 +1186,71 @@ pub fn push(from: &Path, to: &Repo) -> Result<()> {
     to.put("index.json", &std::fs::read(from.join("index.json"))?)?;
     println!("pushed {} blobs ({:.1} MB), {} already present", up.load(Relaxed), bytes.load(Relaxed) as f64 / 1048576.0, skip.load(Relaxed));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(n: u8) -> String {
+        format!("sha256:{}", hex(&[n; 32]))
+    }
+
+    fn entry(path: &str, hash: String, recipes: Vec<Recipe>) -> MEntry {
+        MEntry { path: path.into(), hash, size: 1, recipes }
+    }
+
+    fn recipe(codec: &str, sources: Vec<String>, blob_size: u64) -> Recipe {
+        Recipe { codec: codec.into(), sources, blob: (codec != "copy").then(|| h(0xbb)), blob_size }
+    }
+
+    fn manifest(entries: Vec<MEntry>, mounted: Vec<&str>) -> Manifest {
+        Manifest { format: 1, version: 1, mounted_retail: mounted.into_iter().map(String::from).collect(), entries, aux: vec![] }
+    }
+
+    #[test]
+    fn hash_and_path_checks() {
+        assert!(valid_hash(&h(1)));
+        assert!(!valid_hash("sha256:../../etc/passwd"));
+        assert!(!valid_hash(&h(1).to_uppercase()));
+        assert!(!valid_hash(&h(1)[..70]));
+        assert!(valid_rel_path("lua/ui/game.lua"));
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "c:/x", "a\\..\\b", "a/"] {
+            assert!(!valid_rel_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_hostile_manifests() {
+        let ok = || entry("lua/a.lua", h(1), vec![recipe("zstd", vec![], 5)]);
+        assert!(manifest(vec![ok()], vec!["lua.scd"]).validate().is_ok());
+        assert!(manifest(vec![entry("../../.bashrc", h(1), vec![])], vec![]).validate().is_err());
+        assert!(manifest(vec![entry("mounts.json", h(1), vec![])], vec![]).validate().is_err());
+        assert!(manifest(vec![ok()], vec!["../../x.scd"]).validate().is_err());
+        assert!(manifest(vec![ok(), ok()], vec![]).validate().is_err(), "duplicate path");
+        assert!(manifest(vec![entry("a", "sha256:../x".into(), vec![])], vec![]).validate().is_err());
+        assert!(manifest(vec![entry("a", h(1), vec![recipe("copy", vec![], 0)])], vec![]).validate().is_err(), "copy without source");
+        assert!(manifest(vec![entry("a", h(1), vec![recipe("bsdiff", vec![h(2), h(3)], 1)])], vec![]).validate().is_err());
+        let mut big = ok();
+        big.size = MAX_CONTENT + 1;
+        assert!(manifest(vec![big], vec![]).validate().is_err());
+    }
+
+    /// X can be built from Y (cheap) or from retail R; Y only from X. Evaluating X first used to memoise
+    /// Y as unreachable (cut by the cycle back to X), so Y later looked unbuildable.
+    #[test]
+    fn resolver_does_not_memoise_cycle_cuts() {
+        let (r, x, y) = (h(0x10), h(0x11), h(0x12));
+        let retail = Retail::new(vec![Entry { file: "r.bin".into(), entry: None, size: 1, crc32: None, hash: r.clone() }]);
+        let ex = entry("x", x.clone(), vec![recipe("zstd-patch", vec![y.clone()], 1), recipe("zstd-patch", vec![r.clone()], 100)]);
+        let ey = entry("y", y.clone(), vec![recipe("zstd-patch", vec![x.clone()], 1)]);
+        let nodes: HashMap<&str, &MEntry> = [(x.as_str(), &ex), (y.as_str(), &ey)].into();
+        let (a, b, c, d) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0), AtomicUsize::new(0));
+        let repo = Repo::Local(PathBuf::from("/nonexistent"));
+        let store = PathBuf::from("/nonexistent/store");
+        let res = Resolver { repo: &repo, retail: &retail, retail_root: Path::new("/nonexistent"), store: &store, nodes, n_copy: &a, n_dl: &b, dl_bytes: &c, n_hops: &d };
+        let mut memo = HashMap::new();
+        assert_eq!(res.cost(&x, &mut memo, &mut HashSet::new()).0, Some(100));
+        assert_eq!(res.cost(&y, &mut memo, &mut HashSet::new()).0, Some(101));
+    }
 }

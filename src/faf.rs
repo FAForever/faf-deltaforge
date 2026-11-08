@@ -44,17 +44,41 @@ pub struct Part {
     pub items: Vec<Item>,
 }
 
+/// Rows of `updates_faf_files.csv`. Several rows for the same (fileId, version) are reduced to the one
+/// with the highest row id (the later upload; e.g. fileId 18 / 3832 has a broken `projectiles_3832.nx2`,
+/// row 2657, superseded by `projectiles.3832.nx2`, row 2658), so every resolver sees exactly one row per
+/// (fileId, version) and the "highest version <= N" rule has no ties.
 fn read_rows(p: &Path) -> Result<Vec<Row>> {
-    let mut v = vec![];
-    for l in BufReader::new(File::open(p)?).lines() {
+    let mut v: Vec<(u64, Row)> = vec![];
+    for (n, l) in BufReader::new(File::open(p)?).lines().enumerate() {
         let l = l?;
         let c: Vec<&str> = l.trim().split(',').collect();
         if c.len() < 6 {
             continue;
         }
-        v.push(Row { file_id: c[1].parse()?, version: c[2].parse()?, name: c[3].into(), md5: c[4].to_lowercase() });
+        let ctx = || format!("{}:{}", p.display(), n + 1);
+        v.push((c[0].parse().with_context(ctx)?, Row { file_id: c[1].parse().with_context(ctx)?, version: c[2].parse().with_context(ctx)?, name: c[3].into(), md5: c[4].to_lowercase() }));
     }
-    Ok(v)
+    let mut best: HashMap<(u32, u32), usize> = HashMap::new();
+    for (i, (id, r)) in v.iter().enumerate() {
+        match best.get(&(r.file_id, r.version)) {
+            Some(&j) => {
+                let (jid, jr) = &v[j];
+                if jr.name != r.name || jr.md5 != r.md5 {
+                    let (keep, drop) = if id > jid { (r, jr) } else { (jr, r) };
+                    eprintln!("note: fileId {} version {} has two rows; using {} (higher row id), ignoring {}", r.file_id, r.version, keep.name, drop.name);
+                }
+                if id > jid {
+                    best.insert((r.file_id, r.version), i);
+                }
+            }
+            None => {
+                best.insert((r.file_id, r.version), i);
+            }
+        }
+    }
+    let keep: HashSet<usize> = best.into_values().collect();
+    Ok(v.into_iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, (_, r))| r).collect())
 }
 
 fn load_baseline(paths: &[std::path::PathBuf]) -> Result<Vec<Entry>> {
@@ -128,7 +152,8 @@ pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std:
     let rows = read_rows(files_csv)?;
     let logical: HashMap<u32, String> = BufReader::new(File::open(logical_csv)?)
         .lines()
-        .filter_map(|l| l.ok())
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
         .filter_map(|l| {
             let c: Vec<_> = l.split(',').map(str::to_string).collect();
             Some((c.get(1)?.parse().ok()?, c.get(2)?.clone()))
@@ -308,7 +333,7 @@ pub fn scan(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::
 
     // --- change frequency
     let mut freq: Vec<(u32, usize)> = change_count.iter().enumerate().filter(|(_, c)| **c > 0).map(|(i, c)| (*c, i)).collect();
-    freq.sort_by(|a, b| b.0.cmp(&a.0));
+    freq.sort_by_key(|x| std::cmp::Reverse(x.0));
     let mut w = BufWriter::new(File::create(out.join("faf_change_freq.csv"))?);
     writeln!(w, "path,changes,in_baseline")?;
     for (c, i) in &freq {

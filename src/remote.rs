@@ -9,6 +9,18 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// A missing object (HTTP 404 / no such file). Typed so callers do not have to match error text.
+#[derive(Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not found: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 #[derive(Clone)]
 pub struct S3 {
     endpoint: String, // scheme://host[:port], no trailing slash
@@ -46,7 +58,13 @@ impl Repo {
                 .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
                 .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
             let endpoint = endpoint.trim_end_matches('/').to_string();
-            let host = endpoint.split_once("://").map_or(endpoint.as_str(), |x| x.1).to_string();
+            let Some((scheme, host)) = endpoint.split_once("://") else {
+                bail!("s3 endpoint {endpoint:?} needs a scheme (https://host[:port])");
+            };
+            if !matches!(scheme, "http" | "https") || host.is_empty() || host.contains('/') {
+                bail!("s3 endpoint {endpoint:?} must be http(s)://host[:port] without a path");
+            }
+            let host = host.to_string();
             let creds = match (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY")) {
                 (Ok(a), Ok(s)) if !a.is_empty() => Some((a, s, std::env::var("AWS_SESSION_TOKEN").ok().filter(|t| !t.is_empty()))),
                 _ => None,
@@ -70,7 +88,7 @@ impl Repo {
     /// Fetch one object. A missing object is an error whose message contains "not found".
     pub fn get(&self, key: &str) -> Result<Vec<u8>> {
         match self {
-            Repo::Local(p) => std::fs::read(p.join(key)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { anyhow!("not found: {key}") } else { e.into() }),
+            Repo::Local(p) => std::fs::read(p.join(key)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { NotFound(key.to_string()).into() } else { e.into() }),
             Repo::Http { base } => http("GET", &format!("{base}/{key}"), &[], None).map(|r| r.1),
             Repo::S3(s) => s.request("GET", key, None).map(|r| r.1),
         }
@@ -84,7 +102,7 @@ impl Repo {
         };
         match r {
             Ok(_) => Ok(true),
-            Err(e) if e.to_string().contains("not found") => Ok(false),
+            Err(e) if e.is::<NotFound>() => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -94,7 +112,7 @@ impl Repo {
             Repo::Local(p) => {
                 let f = p.join(key);
                 std::fs::create_dir_all(f.parent().unwrap())?;
-                let tmp = f.with_extension("part");
+                let tmp = f.with_file_name(format!(".{}.part", f.file_name().unwrap_or_default().to_string_lossy()));
                 std::fs::write(&tmp, data)?;
                 std::fs::rename(tmp, f)?;
                 Ok(())
@@ -136,7 +154,7 @@ fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8
         })();
         match res {
             Ok((st, d)) if (200..300).contains(&st) => return Ok((st, d)),
-            Ok((404, _)) if method != "PUT" => bail!("not found: {url}"),
+            Ok((404, _)) if method != "PUT" => return Err(NotFound(url.to_string()).into()),
             Ok((st, d)) if st == 429 || st >= 500 => last = anyhow!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(200)])),
             Ok((st, d)) => bail!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(300)])),
             Err(e) => last = anyhow!("{method} {url}: {e}"),

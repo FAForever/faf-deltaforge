@@ -44,7 +44,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
             }
             let path = &id_names[it.path as usize];
             let ex = extra.get(&(path.clone(), it.crc, it.size));
-            let uses = (it.class == Class::Modified && diff.contains(path.as_str())) || ex.map_or(false, |v| v.iter().any(|(_, _, e)| diff.contains(e.to_lowercase().as_str())));
+            let uses = (it.class == Class::Modified && diff.contains(path.as_str())) || ex.is_some_and(|v| v.iter().any(|(_, _, e)| diff.contains(e.to_lowercase().as_str())));
             if uses {
                 sel.push((*it, *ri, *v));
             }
@@ -61,7 +61,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
             for e in 0..2 {
                 let mut dict = vec![];
                 if it.class == Class::Modified {
-                    let (f, en) = &by_path[e][path];
+                    let (f, en) = by_path[e].get(path).ok_or_else(|| anyhow::anyhow!("modified {path} has no entry in edition {e}"))?;
                     dict.extend(read_zip_entry(&roots[e].join(f), en)?);
                 }
                 for (_, f, en) in ex.map(|v| v.as_slice()).unwrap_or(&[]) {

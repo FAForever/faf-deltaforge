@@ -327,7 +327,7 @@ is byte-identical to the reference (27,456 engine-visible paths at 3840, 0 wrong
 extra, exe identical). Fresh 3830: 478 MB, 3.8 s; update 3830 -> 3840: 16.6 MB (level 10, incl.
 exe); fresh 3720: 77 MB. Corrupt blobs and a missing retail source are rejected. Not done:
 multi-hop chains in the client, keyframes, the compliance gate on literals,
-non-FAF-part files (init_faf.lua, dlls), and parallel-safe cache locking.
+non-FAF-part files (init_faf.lua, dlls). (Cache locking: done, see the review notes below.)
 
 Full history (`out/proto_publish_all.txt`, `out/verify_all_{steam,gog}.txt`): all 197 versions with
 rows, 3608..3840, published into one repository (1,002 MB of blobs) and installed in ascending
@@ -413,8 +413,35 @@ then manifests, then `index.json`. Tested: SigV4 against the AWS documentation t
 and install through an independent SigV4-verifying mock S3 (wrong secret and anonymous access are
 rejected); install through `python -m http.server`. Fresh 3830 over HTTP: 478 MB, 6.2 s on
 localhost, update 3830 -> 3840: 16.6 MB, 1.6 s; both editions verify byte-identical. Not tested
-against real AWS. The manifest itself is not signed yet (integrity of the manifest and the mount
-list would need a signature, see open items).
+against real AWS. Manifests (including the mount list) are covered by the signed index (hash and
+size per version).
+
+Review (2026-11-08), fixes in the prototype:
+- **Version 3832 was wrong in every earlier repository.** `updates_faf_files.csv` has two rows for
+  fileId 18 / 3832: `projectiles_3832.nx2` (row 2657, not a zip) and `projectiles.3832.nx2`
+  (row 2658). `proto::current_rows` kept the first on the tie, the broken part had no items and
+  was dropped, so 3832 shipped **0 projectile entries** (`work/repo-chainall`, `work/repo-signed`).
+  `verify` shares `plan()`, so the "197/197 byte-identical" result above did not catch it. Now
+  `faf::read_rows` keeps the highest row id per (fileId, version) for every resolver, and `plan()`
+  fails on a mounted part that is missing or not a zip. 3832 republished: 625 projectile
+  entries, byte-identical on both editions.
+- Client hardening: manifests are validated before use (hashes `sha256:<64 hex>`, entry paths
+  relative without `..`, archive names without `/`, recipe shape per codec, size cap 1 GiB), so a
+  bad manifest cannot write outside the tree, even with `--insecure`. Retail reads and store
+  contents are hash-checked (a changed retail file or a damaged hard-linked tree file used to go
+  into the store under the wrong hash); damaged store files are rebuilt. The retail index is
+  rescanned when the work dir is used with a different retail root. An exclusive lock on
+  `<work>/.lock` serialises installs; leftover temp files are removed; all writes are atomic.
+- Resolver: path-dependent "unreachable" results (a cycle cut) were memoised and could make a
+  reachable node look unbuildable later; they are no longer memoised (unit test).
+- Signing: the index sequence is strictly increasing (`max(now, previous + 1)`; same-second
+  publishes used to repeat it), the index lists every manifest in the repository (the unsigned one
+  used to list only the last run), publish checks that the release key is delegated in `keys.json`
+  under the same repo id, `verify_strict` is used, format fields are checked, and `trust.json`
+  keeps the highest sequence per repo id.
+- Publish: blobs and manifests are written atomically (a crash used to leave truncated blobs that
+  later runs skipped as present); `push` skips temp files. Compliance index keeps one source per
+  window and edition, so dictionary repair finds an edition's own file.
 
 ## 5. Test field (Rust)
 

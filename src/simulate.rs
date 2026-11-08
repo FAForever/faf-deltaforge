@@ -98,12 +98,10 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
 
     // baseline source index from the Steam inventory
     let mut by_path: HashMap<String, (String, String)> = HashMap::new();
-    let mut by_content: HashMap<(u32, u64), (String, String)> = HashMap::new();
     for l in BufReader::new(File::open(&baselines[0])?).lines() {
         let e: Entry = serde_json::from_str(&l?)?;
-        if let (Some(en), Some(crc)) = (&e.entry, e.crc32) {
+        if let (Some(en), Some(_crc)) = (&e.entry, e.crc32) {
             by_path.entry(en.to_lowercase()).or_insert((e.file.clone(), en.clone()));
-            by_content.entry((crc, e.size)).or_insert((e.file.clone(), en.clone()));
         }
     }
 
@@ -139,7 +137,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
                     Class::Modified | Class::New if ex.is_some() || c.item.class == Class::Modified => {
                         let mut src = vec![];
                         if c.item.class == Class::Modified {
-                            let (f, e) = &by_path[path];
+                            let (f, e) = by_path.get(path).ok_or_else(|| anyhow!("modified {path} has no baseline entry"))?;
                             src = read_zip_entry(&roots[0].join(f), e)?;
                             c.n_src = 1;
                         }
@@ -166,7 +164,6 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
             eprintln!("error {}: {e:#}", id_names[*pid as usize]);
         }
     });
-    let _ = &by_content;
     let table: HashMap<(u32, (u32, u64)), &Content> = work.iter().flat_map(|(p, v)| v.iter().map(move |c| ((*p, c.key), c))).collect();
 
     // per-content CSV
@@ -182,7 +179,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
 
     // storage totals
     let mb = |b: usize| b as f64 / 1048576.0;
-    let (mut raw, mut full_all, mut base_all, mut prev_all, mut best_all) = (0, 0, 0, 0, 0);
+    let (mut raw, mut full_all, mut base_all, mut best_all) = (0, 0, 0, 0);
     let mut by_class = [(0usize, 0usize, 0usize); 5]; // count, raw, best
     for c in &all {
         raw += c.item.size as usize;
@@ -195,7 +192,6 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
             _ => c.full,
         };
         base_all += if derived { c.base.unwrap_or(0) } else { c.full };
-        prev_all += if derived { c.prev.or(c.base).unwrap_or(0) } else { c.full };
         best_all += best;
         let k = &mut by_class[if c.derived && c.item.class == Class::New { 4 } else { c.item.class as usize }];
         k.0 += 1;
@@ -205,7 +201,6 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
     println!("== server storage, all {} distinct contents ==", all.len());
     println!("raw {:.0} MB | everything as full zstd (NOT allowed for derived) {:.0} MB", mb(raw), mb(full_all));
     println!("patches only from baseline (+full for new) {:.0} MB | cheapest of baseline/prev {:.0} MB", mb(base_all), mb(best_all));
-    let _ = prev_all;
     for (i, n) in ["identical", "copy", "modified", "new", "new->derived"].iter().enumerate().skip(1) {
         let k = by_class[i];
         println!("  {n:9} {:6} contents, raw {:7.0} MB, best-patch/full {:7.0} MB", k.0, mb(k.1), mb(k.2));
@@ -225,9 +220,9 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std::p
             let c = table[&(it.path, key)];
             let derived = c.derived;
             // patch from client's current content of this path, if that is the previous distinct content
-            let prev_ok = have.map_or(false, |h| {
+            let prev_ok = have.is_some_and(|h| {
                 let l = &work.binary_search_by_key(&it.path, |(p, _)| *p).map(|i| &work[i].1).unwrap();
-                l.iter().position(|x| x.key == key).map_or(false, |pos| pos > 0 && l[pos - 1].key == h)
+                l.iter().position(|x| x.key == key).is_some_and(|pos| pos > 0 && l[pos - 1].key == h)
             });
             let mut best = if derived { c.base.unwrap_or(usize::MAX) } else { c.full };
             if prev_ok {

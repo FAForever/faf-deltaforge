@@ -27,6 +27,7 @@ fn sections(b: &[u8]) -> Vec<(String, u64, u64)> {
 }
 
 pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64) -> Result<()> {
+    crate::compliance::check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let mut builds: Vec<(u32, String, String)> = vec![];
     for l in std::io::BufRead::lines(BufReader::new(File::open(files_csv)?)) {
@@ -62,6 +63,9 @@ pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf
     }
     eprintln!("{} builds, {} distinct target windows", data.len(), map.len());
     let mut fnames: Vec<String> = vec![];
+    if roots.len() != baselines.len() {
+        anyhow::bail!("{} roots for {} baselines; give one root per baseline, same order", roots.len(), baselines.len());
+    }
     for (ed, (root, jl)) in roots.iter().zip(baselines).enumerate() {
         let mut groups: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
         for l in std::io::BufRead::lines(BufReader::new(File::open(jl)?)) {
@@ -110,7 +114,7 @@ pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf
     println!("per build: retail-matching bytes NOT in client's own exe (KB): A = in client's other files, B = only in the other edition");
     println!("{:>6} | {:>10} {:>8} {:>8} | {:>10} {:>8} {:>8}", "build", "steam:tot", "A", "B", "gog:tot", "A", "B");
     let mut sums = [[0u64; 3]; 2];
-    let mut srcA: [HashMap<u32, u64>; 2] = Default::default();
+    let mut src_a: [HashMap<u32, u64>; 2] = Default::default();
     let n = data.len();
     for (i, (v, _)) in data.iter().enumerate() {
         let mut row = String::new();
@@ -124,7 +128,7 @@ pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf
                 }
                 if f & own_oth != 0 {
                     a.push(*p);
-                    *srcA[e].entry(ids[e]).or_default() += 1;
+                    *src_a[e].entry(ids[e]).or_default() += 1;
                 } else {
                     bb.push(*p);
                 }
@@ -147,7 +151,7 @@ pub fn run(dir: &Path, files_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf
             sums[e][1] as f64 / n as f64 / 1024.0,
             sums[e][2] as f64 / n as f64 / 1024.0
         );
-        let mut v: Vec<_> = srcA[e].iter().collect();
+        let mut v: Vec<_> = src_a[e].iter().collect();
         v.sort_by_key(|x| std::cmp::Reverse(*x.1));
         println!("  A comes from (windows summed over builds): {:?}", v.iter().take(6).map(|(k, c)| (fnames[**k as usize].as_str(), **c)).collect::<Vec<_>>());
     }

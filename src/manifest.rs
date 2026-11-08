@@ -53,6 +53,13 @@ fn pct(v: &[usize], p: f64) -> usize {
 }
 
 /// Overlay-only manifest (non-identical entries, sorted by path) for every manifest-changing version.
+///
+/// Measurement model, not the engine's mount rule: the highest fileId wins a path conflict and every part
+/// counts, including parts the init never mounts (`faforever.faf`, `modules.nx2`/`schook.nx2` later).
+/// `mount-check` showed that the winner is the same as under the engine rule (first mounted wins), so the
+/// only bias is that unmounted parts are included: about 10.8 MB of overlay at 3840 that the game never
+/// sees (DESIGN-NEXT.md, mount order). The numbers recorded so far were made with this model. `publish`
+/// and `verify` (`proto::plan`) use the engine rule.
 pub fn resolve(rows: &[crate::faf::Row], parts: &[crate::faf::Part], id_names: &[String]) -> Vec<(u32, Vec<(Item, usize)>)> {
     let mut by_version: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
@@ -65,7 +72,7 @@ pub fn resolve(rows: &[crate::faf::Row], parts: &[crate::faf::Part], id_names: &
             current.insert(rows[i].file_id, i);
         }
         let mut cur: HashMap<u32, (Item, usize)> = HashMap::new();
-        for (_, &ri) in &current {
+        for &ri in current.values() {
             for it in &parts[ri].items {
                 cur.insert(it.path, (*it, ri));
             }

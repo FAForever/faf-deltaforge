@@ -23,7 +23,7 @@ pub(crate) fn scd_whitelist(text: &str) -> Option<HashSet<String>> {
     if let Some(i) = text.find("whitelist =") {
         let rest = &text[i..];
         let end = rest.find('}')?;
-        return Some(rest[..end].lines().flat_map(|l| q(l)).collect());
+        return Some(rest[..end].lines().flat_map(q).collect());
     }
     None
 }
@@ -31,12 +31,12 @@ pub(crate) fn scd_whitelist(text: &str) -> Option<HashSet<String>> {
 pub(crate) fn nx2_whitelist(text: &str) -> Option<HashSet<String>> {
     let q = |l: &str| -> Vec<String> { l.split('"').skip(1).step_by(2).map(|s| s.to_lowercase()).collect() };
     if text.contains("allowedAssetsNxy") {
-        return Some(text.lines().map(|l| l.trim_start()).filter(|t| t.starts_with("allowedAssetsNxy[") && t.contains("= true")).flat_map(|t| q(t)).collect());
+        return Some(text.lines().map(|l| l.trim_start()).filter(|t| t.starts_with("allowedAssetsNxy[") && t.contains("= true")).flat_map(&q).collect());
     }
     if let Some(i) = text.find("whitelist =") {
         let rest = &text[i..];
         let end = rest.find('}')?;
-        return Some(rest[..end].lines().flat_map(|l| q(l)).collect());
+        return Some(rest[..end].lines().flat_map(q).collect());
     }
     None
 }
@@ -71,10 +71,12 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         let wl = match current.get(&2) {
             Some(&ri) => {
                 let n = rows[ri].name.clone();
-                cache.entry(n.clone()).or_insert_with(|| {
-                    let t = std::fs::read_to_string(dir.join(&n)).unwrap_or_default();
-                    (scd_whitelist(&t), nx2_whitelist(&t))
-                }).clone()
+                if !cache.contains_key(&n) {
+                    // an unreadable init must not silently mean "mount everything"
+                    let t = anyhow::Context::with_context(std::fs::read_to_string(dir.join(&n)), || format!("init file {n}"))?;
+                    cache.insert(n.clone(), (scd_whitelist(&t), nx2_whitelist(&t)));
+                }
+                cache[&n].clone()
             }
             None => last.clone(),
         };
@@ -83,14 +85,14 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         let mut faf: HashSet<&str> = HashSet::new();
         for (fid, &ri) in &current {
             let Some(n) = logical.get(fid).map(|n| n.to_lowercase()) else { continue };
-            if !n.ends_with(".nx2") || wl.1.as_ref().map_or(false, |s| !s.contains(&n)) {
+            if !n.ends_with(".nx2") || wl.1.as_ref().is_some_and(|s| !s.contains(&n)) {
                 continue;
             }
             for it in &parts[ri].items {
                 faf.insert(id_names[it.path as usize].as_str());
             }
         }
-        let mounted = |a: &str| wl.0.as_ref().map_or(true, |s| s.contains(a));
+        let mounted = |a: &str| wl.0.as_ref().is_none_or(|s| s.contains(a));
         let mut vis: HashSet<&str> = faf.clone();
         for (a, es) in &arch {
             if mounted(a) {

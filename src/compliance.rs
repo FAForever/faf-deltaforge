@@ -14,6 +14,13 @@ use crate::inventory::Entry;
 
 const W: usize = 64;
 
+pub(crate) fn check_mdiv(mdiv: u64) -> Result<()> {
+    if mdiv == 0 || !mdiv.is_power_of_two() {
+        anyhow::bail!("window sampling divisor must be a power of two, got {mdiv}");
+    }
+    Ok(())
+}
+
 /// Calls f(pos, mixed_hash) for every selected, non-uniform 64-byte window (pos = window start).
 pub(crate) fn windows(mut r: impl Read, mask: u64, f: &mut impl FnMut(u64, u64)) -> Result<()> {
     const B: u64 = 0x100000001b3;
@@ -46,7 +53,10 @@ pub(crate) fn windows(mut r: impl Read, mask: u64, f: &mut impl FnMut(u64, u64))
             ring[i] = b;
             if pos >= W as u64 - 1 {
                 let m = (h ^ (h >> 29)).wrapping_mul(0x9E3779B97F4A7C15);
-                if (m >> 32) & mask == 0 && eqc < 56 {
+                // eqc covers 64 pairs; the one in slot (i+1)%W straddles the window start (byte before the
+                // window, first byte), so leave it out: sampling must depend on the window's content only
+                let inner = eqc - eqr[(i + 1) % W] as u32;
+                if (m >> 32) & mask == 0 && inner < 56 {
                     f(pos + 1 - W as u64, m);
                 }
             }
@@ -104,7 +114,17 @@ pub(crate) struct Index {
     pub editions: Vec<Edition>,
 }
 
+/// Source id of window `m`, preferring edition `ed` (keys may repeat once per edition).
+pub(crate) fn source_of(keys: &[u64], ids: &[u32], srcs: &[(usize, String, Option<String>)], m: u64, ed: usize) -> Option<u32> {
+    let (lo, hi) = (keys.partition_point(|k| *k < m), keys.partition_point(|k| *k <= m));
+    ids[lo..hi].iter().copied().find(|&i| srcs[i as usize].0 == ed).or_else(|| ids.get(lo).copied().filter(|_| lo < hi))
+}
+
 pub(crate) fn build_index(baselines: &[PathBuf], roots: &[PathBuf], mdiv: u64) -> Result<Index> {
+    check_mdiv(mdiv)?;
+    if roots.len() != baselines.len() {
+        anyhow::bail!("{} roots for {} baselines; give one root per baseline, same order", roots.len(), baselines.len());
+    }
     let mask = mdiv - 1;
     let mut items: HashMap<String, (usize, String, Option<String>)> = HashMap::new(); // hash -> (edition, file, entry)
     let mut editions = vec![];
@@ -154,7 +174,9 @@ pub(crate) fn build_index(baselines: &[PathBuf], roots: &[PathBuf], mdiv: u64) -
         .collect::<Result<_>>()?;
     let mut pairs: Vec<(u64, u32)> = parts.into_iter().flatten().collect();
     pairs.par_sort_unstable();
-    pairs.dedup_by_key(|p| p.0);
+    // one source per window AND edition: a window shared by both editions' (different) files must be
+    // attributable to each edition's own file, otherwise dictionary repair cannot find GOG's copy
+    pairs.dedup_by_key(|p| (p.0, srcs[p.1 as usize].0));
     let index: Vec<u64> = pairs.iter().map(|p| p.0).collect();
     let index_src: Vec<u32> = pairs.iter().map(|p| p.1).collect();
     drop(pairs);
@@ -164,6 +186,7 @@ pub(crate) fn build_index(baselines: &[PathBuf], roots: &[PathBuf], mdiv: u64) -
 }
 
 pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBuf], roots: &[PathBuf], out: &Path, mdiv: u64, min_cover: u64, min_windows: usize) -> Result<()> {
+    check_mdiv(mdiv)?;
     let mask = mdiv - 1;
     let Index { keys: index, ids: index_src, srcs, editions } = build_index(baselines, roots, mdiv)?;
 
@@ -187,30 +210,36 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
         ver: u32,
         win: Vec<usize>,
         cov: Vec<u64>,
-        tally: Vec<(u32, usize)>, // source id, hit windows (all editions' own-source not subtracted)
+        tally: Vec<(u32, usize)>, // source id, hit windows not provided by the first edition's own source
     }
     let res: Vec<Res> = targets
         .par_iter()
         .map(|(it, ri, ver)| -> Result<Res> {
             let path = &id_names[it.path as usize];
             let mut z = zip::ZipArchive::new(BufReader::new(File::open(dir.join(&rows[*ri].name))?))?;
-            let mut hits: Vec<(u64, u64)> = vec![];
-            let mut tally: HashMap<u32, usize> = HashMap::new();
+            let mut hits: Vec<(u64, u64, u32)> = vec![];
             windows(z.by_index(it.zidx as usize)?, mask, &mut |p, m| {
-                if let Ok(i) = index.binary_search(&m) {
-                    hits.push((p, m));
-                    *tally.entry(index_src[i]).or_default() += 1;
+                if let Some(id) = source_of(&index, &index_src, &srcs, m, 0) {
+                    hits.push((p, m, id));
                 }
             })?;
+            let (mut win, mut cov) = (vec![], vec![]);
+            let mut tally: HashMap<u32, usize> = HashMap::new();
+            for (e, ed) in editions.iter().enumerate() {
+                let src = if it.class == Class::Modified && !hits.is_empty() { source_set(ed, path, mask)? } else { HashSet::new() };
+                let miss: Vec<&(u64, u64, u32)> = hits.iter().filter(|(_, m, _)| !src.contains(m)).collect();
+                if e == 0 {
+                    // candidate extra sources: only windows the own source does not already provide (a window
+                    // of the own content may be credited to an identical copy in another archive)
+                    for h in &miss {
+                        *tally.entry(h.2).or_default() += 1;
+                    }
+                }
+                win.push(miss.len());
+                cov.push(covered(&miss.iter().map(|h| h.0).collect::<Vec<_>>()));
+            }
             let mut tally: Vec<(u32, usize)> = tally.into_iter().collect();
             tally.sort_by_key(|t| (std::cmp::Reverse(t.1), t.0));
-            let (mut win, mut cov) = (vec![], vec![]);
-            for ed in &editions {
-                let src = if it.class == Class::Modified && !hits.is_empty() { source_set(ed, path, mask)? } else { HashSet::new() };
-                let pos: Vec<u64> = hits.iter().filter(|(_, m)| !src.contains(m)).map(|(p, _)| *p).collect();
-                win.push(pos.len());
-                cov.push(covered(&pos));
-            }
             Ok(Res { item: *it, ver: *ver, win, cov, tally })
         })
         .collect::<Result<_>>()?;
@@ -231,7 +260,7 @@ pub fn run(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[PathBu
     let (mut nd_new, mut nd_mod) = (0, 0);
     for r in &res {
         let path = &id_names[r.item.path as usize];
-        let own = |id: u32| srcs[id as usize].2.as_ref().map_or(false, |e| e.to_lowercase() == *path);
+        let own = |id: u32| srcs[id as usize].2.as_ref().is_some_and(|e| e.to_lowercase() == *path);
         let extra: Vec<&(u32, usize)> = r.tally.iter().filter(|(id, n)| *n >= min_windows && !own(*id)).take(3).collect();
         let cover = r.cov[0].max(r.cov[1]);
         let derived_new = r.item.class == Class::New && cover >= min_cover && !extra.is_empty();

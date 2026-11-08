@@ -27,7 +27,7 @@ anchors (see DESIGN-NEXT.md 4.12). Counsel should confirm it before release.
 
 ```
 cargo build --release          # binary: target/release/deltaforge-nx
-cargo test --release remote    # SigV4 / HMAC unit tests
+cargo test --release           # unit tests: SigV4/HMAC, signing, manifest validation, resolver
 ```
 
 Needs a current Rust toolchain (tested with cargo 1.99).
