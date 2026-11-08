@@ -48,7 +48,7 @@ struct S3Args {
 
 impl S3Args {
     fn repo(self, spec: &str) -> Result<Repo> {
-        Repo::parse(spec, &transport::Opts { s3_endpoint: self.s3_endpoint, s3_region: self.s3_region })
+        Repo::parse(spec, &transport::Opts { s3_endpoint: self.s3_endpoint, s3_region: self.s3_region, s3_credentials: transport::Credentials::FromEnv })
     }
 }
 
@@ -77,6 +77,26 @@ struct GateArgs {
 impl GateArgs {
     fn config(self) -> GateConfig {
         GateConfig { enabled: !self.no_leak_gate, mdiv: self.leak_mdiv, max_leak: self.max_leak, max_leak_exe: self.max_leak_exe, allow_violations: self.allow_leak_violations, report: self.leak_report }
+    }
+}
+
+/// Which versions the download reports show (defaults: the real FAF history)
+#[derive(Args)]
+struct ReportArgs {
+    /// Versions for the "fresh install of V" rows (the newest is always added)
+    #[arg(long, value_delimiter = ',')]
+    targets: Option<Vec<u32>>,
+    /// Mean download over the last N versions
+    #[arg(long, default_value_t = 40)]
+    last: usize,
+    /// First version of the "all versions" means and the age curve (keyframes)
+    #[arg(long, default_value_t = 3626)]
+    since: u32,
+}
+
+impl ReportArgs {
+    fn versions(self, default_targets: &[u32]) -> analysis::ReportVersions {
+        analysis::ReportVersions { targets: self.targets.unwrap_or_else(|| default_targets.to_vec()), last: self.last, since: self.since }
     }
 }
 
@@ -214,6 +234,8 @@ enum Cmd {
     Simulate {
         #[command(flatten)]
         inp: InputArgs,
+        #[command(flatten)]
+        report: ReportArgs,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
         #[arg(long, default_value_t = 19)]
@@ -260,6 +282,8 @@ enum Cmd {
     Keyframes {
         #[command(flatten)]
         inp: InputArgs,
+        #[command(flatten)]
+        report: ReportArgs,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
         #[arg(long, default_value_t = 19)]
@@ -336,11 +360,11 @@ fn main() -> Result<()> {
         Cmd::ScanRetail { root, out } => legacy::retail::scan(&root, &out),
         Cmd::DiffRetail { a, b, limit } => legacy::retail::diff(&a, &b, limit),
         Cmd::ScanFaf { inp, out, skip_md5 } => analysis::faf_scan::run(&inp.inputs(), &out, !skip_md5),
-        Cmd::Simulate { inp, out, level } => analysis::simulate::run(&inp.inputs(), &out, level),
+        Cmd::Simulate { inp, report, out, level } => analysis::simulate::run(&inp.inputs(), &out, level, &report.versions(&[3630, 3700, 3750, 3800])),
         Cmd::BuildManifests { inp, work, out, level } => analysis::manifest::run(&inp.inputs(), &work, &out, level),
         Cmd::Compliance { inp, out, mdiv, min_cover, min_windows } => analysis::compliance::run(&inp.inputs(), &out, mdiv, min_cover, min_windows),
         Cmd::FinalCheck { inp, out, mdiv } => analysis::finalcheck::run(&inp.inputs(), &out, mdiv),
-        Cmd::Keyframes { inp, out, level } => analysis::keyframes::run(&inp.inputs(), &out, level),
+        Cmd::Keyframes { inp, report, out, level } => analysis::keyframes::run(&inp.inputs(), &out, level, &report.versions(&[3700, 3750, 3781])),
         Cmd::Exe { inp, out, level, mdiv } => analysis::exe::run(&inp.inputs(), &out, level, mdiv),
         Cmd::ExeLeak { inp, out, mdiv } => analysis::exeleak::run(&inp.inputs(), &out, mdiv),
         Cmd::EditionDiff { inp, level } => analysis::editiondiff::run(&inp.inputs(), level),

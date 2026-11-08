@@ -13,18 +13,25 @@ use crate::leak::{covered, windows};
 use crate::legacy::Inputs;
 use crate::legacy::retail::Entry;
 
+/// PE sections as (name, file offset start, end). Empty if `b` is not a PE file.
 fn sections(b: &[u8]) -> Vec<(String, u64, u64)> {
-    let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
-    let pe = u32at(0x3c) as usize;
-    let n = u16::from_le_bytes(b[pe + 6..pe + 8].try_into().unwrap()) as usize;
-    let opt = u16::from_le_bytes(b[pe + 20..pe + 22].try_into().unwrap()) as usize;
-    let mut v = vec![];
-    for i in 0..n {
-        let o = pe + 24 + opt + i * 40;
-        let name = String::from_utf8_lossy(&b[o..o + 8]).trim_end_matches('\0').to_string();
-        v.push((name, u32at(o + 20), u32at(o + 20) + u32at(o + 16)));
-    }
-    v
+    let u16at = |o: usize| b.get(o..o + 2).map(|x| u16::from_le_bytes(x.try_into().unwrap()) as usize);
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as u64);
+    let parse = || -> Option<Vec<(String, u64, u64)>> {
+        let pe = u32at(0x3c)? as usize;
+        if b.get(pe..pe + 4)? != b"PE\0\0" {
+            return None;
+        }
+        let (n, opt) = (u16at(pe + 6)?, u16at(pe + 20)?);
+        (0..n)
+            .map(|i| {
+                let o = pe + 24 + opt + i * 40;
+                let name = String::from_utf8_lossy(b.get(o..o + 8)?).trim_end_matches('\0').to_string();
+                Some((name, u32at(o + 20)?, u32at(o + 20)? + u32at(o + 16)?))
+            })
+            .collect()
+    };
+    parse().unwrap_or_default()
 }
 
 pub fn run(inp: &Inputs, out: &Path, mdiv: u64) -> Result<()> {
@@ -46,6 +53,12 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64) -> Result<()> {
         if got == *md5 {
             data.push((*v, b));
         }
+    }
+    if data.is_empty() {
+        anyhow::bail!("no exe builds with a matching md5 in {}", files_csv.display());
+    }
+    if baselines.len() != 2 {
+        anyhow::bail!("exe-leak compares exactly two editions (steam, gog); got {} baselines", baselines.len());
     }
     // target windows per build
     let hits: Vec<Vec<(u64, u64)>> = data

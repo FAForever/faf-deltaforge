@@ -46,6 +46,12 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
         }
         data.push((*v, name.clone(), b));
     }
+    if data.is_empty() {
+        anyhow::bail!("no exe builds with a matching md5 in {}", files_csv.display());
+    }
+    if roots.len() != 2 || baselines.len() != 2 {
+        anyhow::bail!("exe compares exactly two editions (steam, gog); got {} roots, {} baselines", roots.len(), baselines.len());
+    }
     let srcs: Vec<Vec<u8>> = roots.iter().map(|r| std::fs::read(r.join("bin/SupremeCommander.exe"))).collect::<std::io::Result<_>>()?;
     eprintln!("{} exe builds; sources: {:?} bytes; indexing retail ...", data.len(), srcs.iter().map(|s| s.len()).collect::<Vec<_>>());
     let idx = build_index(baselines, roots, mdiv)?;
@@ -124,6 +130,9 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
         ("zstd patch from prev build", col(&|r| r.zprev)),
         ("bsdiff from prev build", col(&|r| r.bprev)),
     ] {
+        if v.is_empty() {
+            continue; // e.g. no previous build
+        }
         let sum: usize = v.iter().sum();
         let mut v = v;
         let (a, m, z) = med(&mut v);
@@ -133,7 +142,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
     println!("\nbuilds whose patch from <edition> exe would carry retail bytes the source lacks:");
     for (e, n) in ["steam", "gog"].iter().enumerate() {
         let tot: u64 = res.iter().map(|r| r.leak[e]).sum();
-        let mx = res.iter().map(|r| r.leak[e]).max().unwrap();
+        let mx = res.iter().map(|r| r.leak[e]).max().unwrap_or(0);
         println!("  {n}: >=64B {} / >=1KB {} / >=64KB {} of {}; max {:.1} KB, mean {:.1} KB", leaking(e, 64), leaking(e, 1024), leaking(e, 65536), res.len(), mx as f64 / 1024.0, tot as f64 / res.len() as f64 / 1024.0);
     }
     if let Some(r) = res.iter().max_by_key(|r| r.leak[1]) {
@@ -183,7 +192,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32, mdiv: u64) -> Result<()> {
             }
             best
         };
-        let m = |back: usize| (back..n).map(|b| cost(b - back, b)).sum::<usize>() as f64 / (n - back) as f64 / 1024.0;
+        let m = |back: usize| super::mean_cost(0..n, back, cost) / 1024.0;
         let fresh = (0..n).map(|b| kat[b].map_or(res[b].full, |k| (res[k].full + keysz[b]).min(res[b].full))).sum::<usize>() as f64 / n as f64 / 1024.0;
         println!("{:>7} {:>10} {:>12.0} {:>12.0} {:>12.0}", p.map_or("none".into(), |t| format!("T={:.0}%", t * 100.0)), is_key.iter().filter(|x| **x).count(), m(1), m(10), fresh);
     }

@@ -186,7 +186,8 @@ The crate is a library (`src/lib.rs`, which has the module map) plus a thin CLI 
 ## Tests
 
 ```
-cargo test --release           # everything below, about 3 s
+cargo test --release           # everything below, about 5 s
+cargo llvm-cov --release --summary-only   # line coverage (about 90 %); --html for a browsable report
 scripts/e2e-real.sh            # the same cycle on the real inputs (needs retail installs + legacy files)
 ```
 
@@ -201,7 +202,11 @@ scripts/e2e-real.sh            # the same cycle on the real inputs (needs retail
   key, wrong root, expiry); damage (corrupt blob, written tree file, changed retail, hostile
   manifest, cache eviction); the compliance gate (strict budget fails, violations reported, disabled);
   push and HTTP transport; the CLI binary.
-- **Analysis smoke test** (`tests/analysis_smoke.rs`): the measurement commands run through on the
-  synthetic game (`simulate`, `keyframes`, `exe`, `exe-leak` need the real version range).
+- **S3** (`tests/s3.rs`): push and install through a mock S3 that re-checks every SigV4 signature from
+  the wire (wrong secret, session token, anonymous on private and public buckets, anonymous writes,
+  503 retries, fast 404).
+- **Analysis smoke test** (`tests/analysis_smoke.rs`): all measurement commands run through on the
+  synthetic game; `simulate` and `keyframes` take `--targets/--last/--since` for the versions their
+  download reports show (defaults: the real history).
 - `scripts/e2e-real.sh`: signed publish, ascending install + verify on Steam and GOG (`VERSIONS=...`,
   `FRESH=1` for a fresh install of the last version through the whole exe chain).

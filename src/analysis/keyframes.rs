@@ -35,7 +35,7 @@ struct PathRes {
 
 const POLICIES: [Option<f64>; 4] = [None, Some(0.2), Some(0.3), Some(0.5)];
 
-pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
+pub fn run(inp: &Inputs, out: &Path, level: i32, rv: &super::ReportVersions) -> Result<()> {
     let Inputs { legacy_dir: dir, baselines, roots, derived_csv, .. } = inp;
     let Model { rows, parts, id_names, .. } = inp.model(false)?;
     let manifests = crate::analysis::manifest::resolve(&rows, &parts, &id_names);
@@ -276,19 +276,16 @@ pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
         dl
     };
     let n = manifests.len();
-    let first = manifests.iter().position(|(v, _)| *v >= 3626).unwrap();
+    let first = manifests.iter().position(|(v, _)| *v >= rv.since).unwrap_or(0);
+    let targets: Vec<u32> = rv.targets.iter().copied().chain([manifests[n - 1].0]).collect();
+    let (last_n, all) = (n.saturating_sub(rv.last)..n, (first + 10).min(n)..n);
     println!("\n== client download (MB) ==");
-    println!("{:>7} | {:>9} {:>9} {:>9} {:>9} | {:>10} {:>10} | {:>10} {:>10}", "policy", "fresh3700", "fresh3750", "fresh3781", "fresh3840", "1b last40", "10b last40", "1b all", "10b all");
+    let head: String = targets.iter().map(|t| format!(" {:>9}", format!("fresh{t}"))).collect();
+    println!("{:>7} |{head} | {:>10} {:>10} | {:>10} {:>10}", "policy", format!("1b last{}", rv.last), format!("10b last{}", rv.last), "1b all", "10b all");
     for (pi, pol) in POLICIES.iter().enumerate() {
-        let fr = |t: u32| mb(cost(pi, None, manifests.iter().rposition(|(v, _)| *v <= t).unwrap()));
-        let mean = |range: std::ops::Range<usize>, back: usize| {
-            let v: Vec<usize> = range.map(|b| cost(pi, Some(b - back), b)).collect();
-            mb(v.iter().sum::<usize>()) / v.len() as f64
-        };
-        println!(
-            "{:>7} | {:>9.1} {:>9.1} {:>9.1} {:>9.1} | {:>10.2} {:>10.2} | {:>10.2} {:>10.2}",
-            name(*pol), fr(3700), fr(3750), fr(3781), fr(u32::MAX), mean(n - 40..n, 1), mean(n - 40..n, 10), mean(first + 10..n, 1), mean(first + 10..n, 10)
-        );
+        let fresh: String = targets.iter().map(|&t| format!(" {:>9.1}", manifests.iter().rposition(|(v, _)| *v <= t).map_or(f64::NAN, |b| mb(cost(pi, None, b))))).collect();
+        let mean = |range: std::ops::Range<usize>, back: usize| super::mean_cost(range, back, |a, b| cost(pi, Some(a), b)) / 1048576.0;
+        println!("{:>7} |{fresh} | {:>10.2} {:>10.2} | {:>10.2} {:>10.2}", name(*pol), mean(last_n.clone(), 1), mean(last_n.clone(), 10), mean(all.clone(), 1), mean(all.clone(), 10));
     }
     // age curves (policy 0 = baseline + previous-version patches; exe adds ~0.1-5 KB per build, ignored here)
     let dates: HashMap<u32, String> = std::fs::read_to_string(out.join("version_dates.csv")).unwrap_or_default().lines().skip(1).filter_map(|l| { let (v, d) = l.split_once(',')?; Some((v.parse().ok()?, d.to_string())) }).collect();
@@ -311,7 +308,7 @@ pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
     for (mi, up, rp, fr) in shown {
         println!("{:>7} {:>11} {:>8} | {:>12.1} {:>14.1} {:>12.1}", manifests[mi].0, date_of(mi), last - mi, up, rp, fr);
     }
-    println!("\n(prev/key recipes only usable by clients holding exactly that file; fresh = best of retail patch or keyframe 2-hop; 'all' = every version since 3626)");
+    println!("\n(prev/key recipes only usable by clients holding exactly that file; fresh = best of retail patch or keyframe 2-hop; 'all' = every version since {})", rv.since);
     println!("errors: {}", errs.load(std::sync::atomic::Ordering::Relaxed));
     let _ = out;
     let _ = std::io::stdout().flush();

@@ -26,7 +26,7 @@ struct Content {
     n_src: usize,
 }
 
-pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
+pub fn run(inp: &Inputs, out: &Path, level: i32, rv: &super::ReportVersions) -> Result<()> {
     let Inputs { legacy_dir: dir, baselines, roots, derived_csv, .. } = inp;
     let Model { rows, parts, id_names, .. } = inp.model(false)?;
     let manifests = crate::analysis::manifest::resolve(&rows, &parts, &id_names);
@@ -171,8 +171,8 @@ pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
     println!("\n== client download (MB), steam baseline, zstd patches, no keyframes ==");
     println!("{:>8} {:>10} {:>12} {:>12}", "target", "scenario", "download", "all-full*");
     let n = manifests.len();
-    for &t in &[3630u32, 3700, 3750, 3800, u32::MAX] {
-        let b = manifests.iter().rposition(|(v, _)| *v <= t).unwrap();
+    for &t in rv.targets.iter().chain([&u32::MAX]) {
+        let Some(b) = manifests.iter().rposition(|(v, _)| *v <= t) else { continue };
         let v = manifests[b].0;
         let (d, f) = cost(None, b);
         println!("{v:>8} {:>10} {:>12.1} {:>12.1}", "fresh", mb(d), mb(f));
@@ -183,11 +183,8 @@ pub fn run(inp: &Inputs, out: &Path, level: i32) -> Result<()> {
             }
         }
     }
-    let avg = |back: usize| {
-        let r: Vec<_> = (n - 40..n).map(|b| cost(Some(b - back), b).0).collect();
-        r.iter().sum::<usize>() as f64 / r.len() as f64
-    };
-    println!("last 40 versions, mean download: 1 behind {:.2} MB, 10 behind {:.2} MB", avg(1) / 1048576.0, avg(10) / 1048576.0);
+    let avg = |back: usize| super::mean_cost(n.saturating_sub(rv.last)..n, back, |a, b| cost(Some(a), b).0);
+    println!("last {} versions, mean download: 1 behind {:.2} MB, 10 behind {:.2} MB", rv.last.min(n), avg(1) / 1048576.0, avg(10) / 1048576.0);
     println!("(*all-full = every changed file as full zstd, i.e. what plain file-level updates would cost; includes original content, so only a size reference)");
     println!("errors: {}; wrote {}/patch_sizes.csv", errs.load(std::sync::atomic::Ordering::Relaxed), out.display());
     Ok(())

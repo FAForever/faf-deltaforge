@@ -30,7 +30,7 @@ pub struct S3 {
     bucket: String,
     prefix: String, // "" or "a/b" (no slashes at the ends)
     region: String,
-    creds: Option<(String, String, Option<String>)>,
+    creds: Option<S3Credentials>,
 }
 
 #[derive(Clone)]
@@ -40,9 +40,37 @@ pub enum Repo {
     S3(S3),
 }
 
+#[derive(Default)]
 pub struct Opts {
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
+    pub s3_credentials: Credentials,
+}
+
+/// Where S3 credentials come from.
+#[derive(Clone, Debug, Default)]
+pub enum Credentials {
+    /// AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (+ AWS_SESSION_TOKEN); anonymous if unset
+    #[default]
+    FromEnv,
+    Anonymous,
+    Given(S3Credentials),
+}
+
+#[derive(Clone, Debug)]
+pub struct S3Credentials {
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
+impl S3Credentials {
+    pub fn from_env() -> Option<S3Credentials> {
+        match (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY")) {
+            (Ok(a), Ok(s)) if !a.is_empty() => Some(S3Credentials { access_key: a, secret_key: s, session_token: std::env::var("AWS_SESSION_TOKEN").ok().filter(|t| !t.is_empty()) }),
+            _ => None,
+        }
+    }
 }
 
 impl Repo {
@@ -67,9 +95,10 @@ impl Repo {
                 bail!("s3 endpoint {endpoint:?} must be http(s)://host[:port] without a path");
             }
             let host = host.to_string();
-            let creds = match (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY")) {
-                (Ok(a), Ok(s)) if !a.is_empty() => Some((a, s, std::env::var("AWS_SESSION_TOKEN").ok().filter(|t| !t.is_empty()))),
-                _ => None,
+            let creds = match &o.s3_credentials {
+                Credentials::FromEnv => S3Credentials::from_env(),
+                Credentials::Anonymous => None,
+                Credentials::Given(c) => Some(c.clone()),
             };
             Ok(Repo::S3(S3 { endpoint, host, bucket: bucket.to_string(), prefix: prefix.trim_matches('/').to_string(), region, creds }))
         } else if spec.starts_with("http://") || spec.starts_with("https://") {
@@ -178,7 +207,7 @@ impl S3 {
         let url = format!("{}{}", self.endpoint, encode_path(&path));
         let headers = match &self.creds {
             None => vec![],
-            Some((ak, sk, tok)) => sign(method, &self.host, &encode_path(&path), &self.region, ak, sk, tok.as_deref(), body.unwrap_or(&[]), &amz_now()),
+            Some(c) => sign(method, &self.host, &encode_path(&path), &self.region, &c.access_key, &c.secret_key, c.session_token.as_deref(), body.unwrap_or(&[]), &amz_now()),
         };
         http(method, &url, &headers, body)
     }
@@ -257,6 +286,29 @@ mod tests {
 
     // Example from the AWS S3 SigV4 documentation: GET /test.txt with Range, AKIAIOSFODNN7EXAMPLE, 20130524.
     // We sign without the range header, so check the primitives instead: HMAC and the time format.
+    #[test]
+    fn parse_repository_specs() {
+        let o = Opts { s3_endpoint: Some("http://127.0.0.1:9000/".into()), s3_region: Some("eu-1".into()), s3_credentials: Credentials::Anonymous };
+        match Repo::parse("s3://bucket/a/b/", &o).unwrap() {
+            Repo::S3(s) => {
+                assert_eq!((s.endpoint.as_str(), s.host.as_str(), s.bucket.as_str(), s.prefix.as_str(), s.region.as_str()), ("http://127.0.0.1:9000", "127.0.0.1:9000", "bucket", "a/b", "eu-1"));
+            }
+            _ => panic!("not s3"),
+        }
+        assert!(Repo::parse("s3:///x", &o).is_err(), "bucket required");
+        for bad in ["127.0.0.1:9000", "ftp://host", "https://host/path"] {
+            let o = Opts { s3_endpoint: Some(bad.into()), ..Opts::default() };
+            assert!(Repo::parse("s3://b", &o).is_err(), "{bad}");
+        }
+        assert!(matches!(Repo::parse("https://cdn.example/faf/", &Opts::default()).unwrap(), Repo::Http { base } if base == "https://cdn.example/faf"));
+        assert!(matches!(Repo::parse("work/repo", &Opts::default()).unwrap(), Repo::Local(_)));
+    }
+
+    #[test]
+    fn encode_path_keeps_unreserved_only() {
+        assert_eq!(encode_path("/b/p q/ä+x"), "/b/p%20q/%C3%A4%2Bx");
+    }
+
     #[test]
     fn hmac_rfc4231_case2() {
         assert_eq!(hex(&hmac(b"Jefe", b"what do ya want for nothing?")), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");

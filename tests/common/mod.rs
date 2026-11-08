@@ -15,6 +15,8 @@
 //! Versions: 100 (init mounts units.scd + old.scd), 101 (lua and exe change), 102 (init drops old.scd,
 //! units part has two rows for the version: a broken upload and the real one with the higher row id).
 #![allow(dead_code)]
+pub mod http;
+pub mod s3;
 use deltaforge_nx::legacy::Inputs;
 use deltaforge_nx::publish::{GateConfig, PublishConfig, SignConfig};
 use std::io::Write;
@@ -39,6 +41,24 @@ pub fn edit(b: &[u8], at: usize, len: usize, seed: u64) -> Vec<u8> {
     let mut v = b.to_vec();
     v[at..at + len].copy_from_slice(&noise(seed, len));
     v
+}
+
+/// A minimal PE header (MZ, PE signature, two sections .text and .data) over `b`, so the exe analyses
+/// can attribute offsets to sections.
+pub fn with_pe_header(mut b: Vec<u8>) -> Vec<u8> {
+    let pe = 0x80usize;
+    b[0..2].copy_from_slice(b"MZ");
+    b[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+    b[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    b[pe + 6..pe + 8].copy_from_slice(&2u16.to_le_bytes());
+    b[pe + 20..pe + 22].copy_from_slice(&0u16.to_le_bytes()); // no optional header
+    for (i, (name, start, end)) in [(b".text\0\0\0", 0x400u32, 0x40000u32), (b".data\0\0\0", 0x40000, 0x60000)].into_iter().enumerate() {
+        let o = pe + 24 + i * 40;
+        b[o..o + 8].copy_from_slice(name);
+        b[o + 16..o + 20].copy_from_slice(&(end - start).to_le_bytes());
+        b[o + 20..o + 24].copy_from_slice(&start.to_le_bytes());
+    }
+    b
 }
 
 pub fn write_zip(p: &Path, files: &[(&str, Vec<u8>)]) {
@@ -73,7 +93,7 @@ impl World {
         let (steam, gog, legacy) = (root.join("steam"), root.join("gog"), root.join("legacy"));
 
         // ---- retail editions
-        let exe_s = noise(1, 400_000);
+        let exe_s = with_pe_header(noise(1, 400_000));
         let exe_g = edit(&exe_s, 100_000, 20_000, 11);
         let (a, b, lobby_s) = (noise(3, 20_000), noise(4, 10_000), noise(5, 8_000));
         let lobby_g = edit(&lobby_s, 2_000, 1_000, 12);
@@ -131,7 +151,11 @@ impl World {
             (10, 2, 102, "init_faf.102.lua"),
             (11, 1, 102, "ForgedAlliance.102.exe"),
         ];
-        let csv: String = rows.iter().map(|(r, f, v, n)| format!("{r},{f},{v},{n},0,0\n")).collect();
+        let md5 = |n: &str| {
+            use md5::{Digest, Md5};
+            deltaforge_nx::util::hex(&Md5::digest(std::fs::read(legacy.join(n)).unwrap()))
+        };
+        let csv: String = rows.iter().map(|(r, f, v, n)| format!("{r},{f},{v},{n},{},0\n", md5(n))).collect();
         write(&root.join("files.csv"), csv.as_bytes());
 
         // ---- inventories, keys

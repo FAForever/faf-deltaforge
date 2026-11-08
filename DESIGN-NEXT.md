@@ -411,7 +411,7 @@ for the parallel downloads; blob and result hashes are still checked, so a CDN o
 trusted for integrity. `push --from <dir> --to s3://...` uploads blobs first (skipping existing),
 then manifests, then `index.json`. Tested: SigV4 against the AWS documentation test vector; push
 and install through an independent SigV4-verifying mock S3 (wrong secret and anonymous access are
-rejected); install through `python -m http.server`. Fresh 3830 over HTTP: 478 MB, 6.2 s on
+rejected; now a permanent test, `tests/s3.rs`); install through `python -m http.server`. Fresh 3830 over HTTP: 478 MB, 6.2 s on
 localhost, update 3830 -> 3840: 16.6 MB, 1.6 s; both editions verify byte-identical. Not tested
 against real AWS. Manifests (including the mount list) are covered by the signed index (hash and
 size per version).

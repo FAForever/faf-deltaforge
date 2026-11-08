@@ -10,7 +10,6 @@ use deltaforge_nx::repo::format::{Codec, Manifest, Node, EXE_PATH};
 use deltaforge_nx::repo::{sign, Repo};
 use deltaforge_nx::util::hash_hex;
 use deltaforge_nx::verify::verify;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 fn install(w: &World, repo: &Repo, retail: &Path, work: &Path, version: u32) -> Result<InstallReport> {
@@ -223,8 +222,8 @@ fn push_and_http_transports() {
     let second = push(&w.repo, &Repo::Local(mirror.clone())).unwrap();
     assert_eq!((second.uploaded, second.skipped), (0, first.uploaded));
 
-    let base = serve(mirror);
-    let repo = Repo::parse(&base, &deltaforge_nx::repo::transport::Opts { s3_endpoint: None, s3_region: None }).unwrap();
+    let base = common::http::serve(common::http::static_files(mirror));
+    let repo = Repo::parse(&base, &deltaforge_nx::repo::transport::Opts::default()).unwrap();
     for (name, retail) in w.editions() {
         let work = w.work(name);
         install(&w, &repo, retail, &work, 100).unwrap();
@@ -269,49 +268,4 @@ fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
         std::fs::copy(e.path(), dst).unwrap();
     }
-}
-
-/// Minimal static HTTP/1.1 server (GET/HEAD, keep-alive) on a free port; returns its base URL.
-fn serve(root: PathBuf) -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", l.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for s in l.incoming().flatten() {
-            let root = root.clone();
-            std::thread::spawn(move || {
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                let mut w = s;
-                loop {
-                    let mut line = String::new();
-                    if r.read_line(&mut line).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let (mut clen, mut h) = (0usize, String::new());
-                    while r.read_line(&mut h).unwrap_or(0) > 2 {
-                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-                            clen = v.trim().parse().unwrap_or(0);
-                        }
-                        h.clear();
-                    }
-                    let mut body = vec![0u8; clen];
-                    let _ = r.read_exact(&mut body);
-                    let mut parts = line.split_whitespace();
-                    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-                    let file = (!path.contains("..")).then(|| root.join(path.trim_start_matches('/'))).and_then(|p| std::fs::read(p).ok());
-                    let _ = match file {
-                        Some(b) => {
-                            let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", b.len());
-                            if method == "GET" {
-                                w.write_all(&b)
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        None => write!(w, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
-                    };
-                }
-            });
-        }
-    });
-    base
 }
