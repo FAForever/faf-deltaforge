@@ -1,5 +1,6 @@
 //! deltaforge-nx: measurement test field and working prototype for the next-generation FAF patching
-//! system. Read `DESIGN-NEXT.md` for the design and the numbers; this is the map of the code.
+//! system. `DESIGN-NEXT.md` has the design and the numbers, `ARCHITECTURE.md` the architecture
+//! (components, repository format, trust model, invariants); this is the map of the code.
 //!
 //! ```text
 //!   legacy ── inputs: FAF history (CSV + zips + exe builds), retail inventories, mount rule

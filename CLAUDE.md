@@ -3,7 +3,8 @@
 Measurement test field (Rust) for the next-generation FAF patching system, successor of
 BiReUS (`~/faf/BiReUS`, Python) and of the never-released Java **Deltaforge**
 (https://github.com/Brutus5000/deltaforge, public, last commit Aug 2020; its README/`PatchTaskV1`
-are worth a look). **Read `DESIGN-NEXT.md` first**: design, hard requirements, test plan.
+are worth a look). **Read `DESIGN-NEXT.md` first** (design, hard requirements, results), then
+`ARCHITECTURE.md` (how the application is built: components, repository format, trust, invariants).
 
 Hard rule: never distribute copyrighted original game content; derived files only as patches
 against content the client already has. Original content stays local; nothing gets uploaded.
@@ -51,7 +52,8 @@ against content the client already has. Original content stays local; nothing ge
 
 ## Status / commands
 Phases 1-3 (measurements) and the prototype (publish / push / install / verify, signing, S3/HTTP) are
-done; results and open items are in DESIGN-NEXT.md, the command list in README.md. Code map: module
+done; results and open items are in DESIGN-NEXT.md, the architecture in ARCHITECTURE.md (keep it
+current when changing components, formats or invariants), the command list in README.md. Code map: module
 docs in `src/lib.rs` (library: legacy, repo, publish, client, verify, analysis; `src/main.rs` is only
 the CLI). Tests: `cargo test --release` (unit tests + end to end on a synthetic game in `tests/`, no
 retail content needed, ~3 s); `scripts/e2e-real.sh` runs the same cycle on the real inputs. Keep the

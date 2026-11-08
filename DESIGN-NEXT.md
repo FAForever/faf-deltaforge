@@ -1,4 +1,4 @@
-# BiReUS Next — Design Notes & Test Plan
+# Deltaforge-NX — Design Notes & Test Plan
 
 Outcome of a design discussion (2026-11-03) on replacing BiReUS with a faster, more robust
 patching system for FAForever. This document is meant to be self-contained: it is the
@@ -306,166 +306,58 @@ removed later; the others never existed there. So hiding needs no whiteout mecha
 **Still open.** Exact patch literals; HDiffPatch comparison; DDS compression of the new
 textures; retail-only files the engine no longer mounts (hiding).
 
-### 4.13 Prototype (one CLI: `publish`, `install`, `verify`)
+### 4.13 Prototype: results
 
-`publish --versions 3830,3838,3840` writes a static repository (`manifests/<v>.json`,
-`blobs/<sha256>`): per version the overlay entries (path, hash, size, recipes) and the list of
-mounted retail archives. Mount order and whitelists are taken from the version's `init_faf`, parts
-the engine never mounts are dropped, retail-identical entries are omitted per edition, recipes
-are `zstd` (FAF-authored), `zstd-patch` (retail sources as dictionary, optional previous version),
-`bsdiff` (exe: one per distinct retail exe, plus previous build) and `copy` (content already in
-retail at another path). `install --retail <root> --work <dir> --version V` indexes the retail
-install once, picks the cheapest recipe whose sources it holds, verifies blob and result
-hashes, fills a content store and hard-links a tree per version (`trees/V/`, `mounts.json`).
-It never modifies retail and never falls back to a full download of derived content (error:
-"verify your game files"). Cache: least recently used store content that the current version does
-not use is evicted above `--cache-mb` (default 3 GB since the review; one version needs ~1.7 GB, the
-full history ~5 GB). Clean-up (`src/client/trees.rs`): each tree's `mounts.json`, written last, lists
-the content hashes it uses, so references are explicit (no reliance on hard-link counts, works on
-Windows and with copies). Store contents no remaining tree references are evicted first; if the store
-is still over the limit, whole trees are removed, oldest first and never the current one. A tree is
-renamed away before deletion, so a tree the game holds open stays complete with its references. `verify` rebuilds the engine-visible file set straight from
-the legacy zips and compares every path's hash, plus the exe.
+The design above is implemented as a working prototype (`publish`, `push`, `install`, `verify`,
+signing, directory/HTTP/S3 transport). How it is built: [`ARCHITECTURE.md`](ARCHITECTURE.md). This
+section keeps what it showed. Raw outputs: `out/proto_*.txt`, `out/verify_*`, `out/leak_gate_*.csv`.
 
-Results (`out/proto_*.txt`; Steam and GOG installs, versions 3689..3840): every checked version
-is byte-identical to the reference (27,456 engine-visible paths at 3840, 0 wrong, 0 missing, 0
-extra, exe identical). Fresh 3830: 478 MB, 3.8 s; update 3830 -> 3840: 16.6 MB (level 10, incl.
-exe); fresh 3720: 77 MB. Corrupt blobs and a missing retail source are rejected. Not done:
-multi-hop chains in the client, keyframes, the compliance gate on literals,
-non-FAF-part files (init_faf.lua, dlls). (Cache locking: done, see the review notes below.)
+**Correctness.** All 197 versions with rows (3608..3840) published into one repository and installed
+in ascending order on Steam and GOG; every installed tree matched the engine-visible file set built
+from the legacy zips (27,456 paths at 3840, exe identical). Caveat found later: `verify` shares the
+mount plan with `publish`, so it could not catch a shared input error. Version 3832 was wrong in all
+those repositories: `updates_faf_files.csv` has two rows for fileId 18 / 3832 (a broken
+`projectiles_3832.nx2`, not a zip, and the real `projectiles.3832.nx2`), the tie picked the broken one
+and 3832 shipped without projectiles. Fixed (highest row id wins; a mounted part that is missing or
+not a zip fails publish); 3832 republished and verified. Lesson: the legacy tables need integrity
+checks, and `verify` needs an independent reference (`mount-check` covers the mount rule).
 
-Full history (`out/proto_publish_all.txt`, `out/verify_all_{steam,gog}.txt`): all 197 versions with
-rows, 3608..3840, published into one repository (1,002 MB of blobs) and installed in ascending
-order on both editions. Every version verifies byte-identical (197/197 on Steam, 197/197 on GOG,
-exe identical each time). Walking all 197 versions in sequence downloads 661 MB in total on Steam,
-less than one fresh 3840 (478 MB) plus the intermediate steps would suggest only because patches
-are small; the unlimited content store ends at 5.0 GB. Caveat: `verify` shares `plan()` with
-`publish`, so a wrong mount-order assumption would not show up here (that is what `mount-check`
-covers). Versions without a row equal the previous version, and version 1 (pre-3608) is not covered.
+**Downloads** (Steam; GOG within a few hundred bytes):
 
-Compliance gate in `publish` (`--max-leak`, `--max-leak-exe`, `--leak-mdiv`, `--no-leak-gate`,
-`--allow-leak-violations`, `--leak-report`): for every recipe it measures the retail bytes (any
-edition's retail) found in the target that the recipe's own sources do not contain, with the sampled
-rolling-hash windows of `compliance` (lower bound, runs of about 200 B or more). Recipes over budget
-are not published; publish fails if an edition is left with no recipe it can use with its own retail
-alone. Over-budget overlay recipes first get a dictionary repair (add the retail files that contain
-the uncovered windows, up to 8 rounds). Writing the gate found a real prototype bug: extra retail
-sources that are loose files (e.g. `bin/MohoEngine.dll`) were never put into dictionaries, which
-had left 20 specteam/albedo textures leaking 0.1-3.2 MB each; fixed, now matches `final-check`.
-Result for all 197 versions (`out/leak_gate_all.csv`, `out/proto_publish_all_gated.txt`):
-overlay 6,285 recipes with leak > 0, only 2 >= 64 KB (max 120 KB, total 2.4 MB); exe 393 recipes,
-388 of them are the per-build retail anchors with 185-330 KB each (95 MB summed over the repo),
-the 5 previous-build patches leak <= 313 B. At the default 64 KB overlay budget one recipe fails
-(`units/urb2303/urb2303_specteam.dds`, Steam only, 103 KB); Steam installs then fail from 3759 on with
-"no usable recipe", which is the gate working as intended. The default budget is a policy
-placeholder to be set with counsel; with 128 KiB all 197 versions verify byte-identical on both
-editions. Open point: `publish` emits a retail-anchor exe recipe for EVERY build (388 x ~250 KB of
-retail literals); the design wants one anchor per edition and a previous-build chain, which needs
-multi-hop chains in the client (not done), so the leak in the repository is far higher than the
-design intends. Hard disk note: the verify loops exhausted inodes (6.06 M) with many hard-linked
-trees; `install` keeps one tree per version by design, so a client should prune old trees. (Done:
-`--keep-trees N`, default 3, keeps the trees of the N most recently installed versions; a pruned
-tree is rebuilt from the store without downloads. Held manifests are likewise kept by most recent
-use, so a replay of an old version keeps its manifest.)
+| Case | Content | Manifest |
+|---|---|---|
+| Fresh 3830 | 478 MB | 0.9 MB |
+| Fresh 3720 | 77 MB | |
+| Fresh 3840 (whole exe chain, 193 hops; 10 s, 1.3 GB peak memory) | 483 MB | 1.0 MB |
+| Update 3830 -> 3838 | 14.4 MB | 0.14 MB (delta) |
+| Update 3838 -> 3840 | 0.01 MB | 0.01 MB (delta) |
+| Update 3830 -> 3840 | 16.6 MB | |
+| All 197 versions in sequence | 660 MB | |
 
-Multi-hop chains (client `Resolver` in `src/client/resolver.rs`): the client treats contents as nodes of a
-recipe graph. A source is free if the client holds it (retail or store); otherwise it has to be built
-by its own recipe. It computes the cheapest download over all chains (memoised, cycle-safe), builds
-intermediate contents in memory only and stores just the final content, so a 197-build exe chain does
-not fill the store. The manifest carries the intermediate nodes as `aux` (currently only the exe
-chain; overlay recipes still use retail or already-stored sources only). `publish --exe-anchor-every N`
-controls the retail-anchor exe recipes: 0 (default) = only for the first published build, every later
-build is a bsdiff from the previous build (0-5 KB); 1 = every build is an anchor (old behaviour).
-Effect on the repository (all 197 versions): exe recipes with retail leak 393 -> 7 (2 anchors, 5 tiny
-chain patches), total exe leak 95.3 MB -> 0.5 MB, repository 1,011 MB -> 779 MB. Tests: the
-incremental walk through all 197 versions verifies byte-identical on Steam and GOG (197/197 each,
-660 MB downloaded in total, same as before); a fresh install of 3840 has to walk the whole chain
-(193 intermediate hops): 483 MB, 10 s, 1.3 GB peak memory, byte-identical on both editions
-(`out/chain_fresh.txt`, `out/verify_chain_*.txt`, `out/leak_gate_chainall.csv`). Cost of long chains is
-CPU only (one bsdiff apply of a 12 MB exe per hop); skip patches or periodic anchors
-(`--exe-anchor-every K`) would shorten it, not needed so far. The gate's "standalone recipe" check
-is chain-aware for the exe. Not done: chains for overlay content (e.g. previous-version patches
-whose previous content the client does not hold), parallel duplicate work when an entry's source is
-another entry that is not stored yet.
+Before manifest deltas, every update also fetched the whole manifest (3.6-4.0 MB of JSON, 10.6-10.8k
+entries), which dominated small updates. Over HTTP on localhost: fresh 3830 in 6.2 s, update 3830 ->
+3840 in 1.6 s. Client store: ~1.7 GB per version, 5.0 GB for the whole history; default limit 3 GB.
 
-Signing (`src/repo/sign.rs`, Ed25519): two levels. A root key (offline; its public key is given to the
-client with `--pubkey`) signs `keys.json`, the list of release public keys that may sign, with repo
-id and expiry (`delegate`). A release key signs `index.json`: repo id, sequence (unix seconds at
-publish), issued/expires, and the SHA-256 and size of every published manifest (`publish --sign-key`;
-`--index-valid-days`, default 30; publish merges earlier versions into the index). Manifests need no
-signature of their own (their hash is in the signed index) and blobs none (hashes in the manifest).
-Both files are envelopes `{payload, key?, sig}` where `payload` is the exact signed JSON text, so no
-canonicalisation is involved. `install` requires `--pubkey` (or an explicit `--insecure`) and
-refuses: bad signatures, release keys the root has not delegated, expired keys.json or index.json,
-a repo id that differs between the two, a sequence lower than the highest this client saw
-(`<work>/trust.json`), a manifest whose hash or size differs from the index, and a manifest whose
-version differs from the one requested. `keygen` writes `<out>.key` (mode 0600) and `<out>.pub`.
-`push` uploads keys.json before index.json. Tests: `out/signing_tests.txt` (9 attack scenarios, all
-rejected as intended) and the full history signed and verified on both editions. Limits, as designed:
-a stolen release key can sign anything until the root re-delegates without it (the client does not
-yet have a revocation list beyond keys.json expiry and replacement); a client that never saw a newer
-index cannot detect rollback, only the expiry limits it; the root public key is the trust anchor and
-must ship with the client; a compromised publisher is out of scope. Not done: root key rotation
-(a new root needs a new client), threshold signatures, signing of the legacy unsigned `--insecure`
-path.
+**Compliance gate** (budgets are placeholders until counsel sets them). Over all 197 versions:
+overlay 6,285 recipes carry some retail bytes, only 2 >= 64 KB (max 120 KB, 2.4 MB in total). At a
+64 KB overlay budget one recipe fails (`units/urb2303/urb2303_specteam.dds`, Steam only, 103 KB) and
+Steam installs from 3759 on fail with "no usable recipe", the gate working as intended; at 128 KiB all
+versions verify on both editions. Writing the gate found that loose-file extra sources (e.g.
+`bin/MohoEngine.dll`) were missing from dictionaries, which had left 20 textures leaking 0.1-3.2 MB.
 
-Transport (`src/repo/transport.rs`): `--repo` on `install` accepts a directory, `http(s)://host/base` or
-`s3://bucket/prefix` (with `--s3-endpoint` / `$AWS_ENDPOINT_URL`, path-style URLs, so MinIO, R2,
-Ceph etc. work). A repository is read with only GET of `index.json`, `manifests/<v>.json` and
-`blobs/<hex>`, so any static host or CDN works. S3 requests are signed with AWS Signature V4 when
-`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`) are set, otherwise
-anonymous (public bucket). Retries with backoff on network errors, 429 and 5xx; one pooled agent
-for the parallel downloads; blob and result hashes are still checked, so a CDN or bucket is not
-trusted for integrity. `push --from <dir> --to s3://...` uploads blobs first (skipping existing),
-then manifests, then `index.json`. Tested: SigV4 against the AWS documentation test vector; push
-and install through an independent SigV4-verifying mock S3 (wrong secret and anonymous access are
-rejected; now a permanent test, `tests/s3.rs`); install through `python -m http.server`. Fresh 3830 over HTTP: 478 MB, 6.2 s on
-localhost, update 3830 -> 3840: 16.6 MB, 1.6 s; both editions verify byte-identical. Not tested
-against real AWS. Manifests (including the mount list) are covered by the signed index (hash and
-size per version).
+**Exe: anchors vs. chain.** One retail anchor per build put 388 anchors of 185-330 KB retail code
+each into the repository (95 MB). Anchoring only the first build and chaining later builds by bsdiff
+(0-5 KB each) brings the exe leak to 0.5 MB (2 anchors, 5 tiny chain patches) and the repository from
+1,011 MB to 779 MB. Cost: a fresh install walks the chain (CPU and memory, see table).
 
-Manifest transfer (`src/publish/index.rs`, `src/client/manifest.rs`): a manifest is 3.6-4.0 MB of JSON
-(10.6-10.8k entries), which dominated small updates (3838 -> 3840 needed 0.01 MB of content but the
-whole manifest). The signed index now also lists, per version, the manifest as a zstd-19 blob
-(`packed`, 0.9-1.0 MB) and as a zstd patch against the previous published version's manifest
-(`delta`: 3838 -> 3840 12 KB, 3830 -> 3838 0.14 MB). The client keeps its last 8 verified manifests
-and walks the delta chain from the newest one it holds; each step is verified against the signed
-hash, a held manifest that no longer matches is ignored. Real data (Steam and GOG): update
-3838 -> 3840 downloads 0.01 MB of manifest + 0.01 MB of content (was 4.0 + 0.01 MB); fresh installs
-0.9-1.0 MB of manifest (was 3.7-4.0 MB). Publish reuses packed/delta blobs of unchanged manifests.
-Downgrades (replays of older versions) use the packed manifest; there are no reverse deltas.
+**Signing.** Two-level Ed25519 (offline root delegates release keys; release key signs the index
+with sequence and expiry). Nine attack scenarios rejected as intended (`out/signing_tests.txt`), now
+part of the test suite.
 
-Download caps: every fetch states the most it accepts (blob: the recipe's signed `blob_size`;
-packed/delta/plain manifest: the signed size; keys.json / index.json: 16 MiB). Larger responses fail
-at once with a typed error, by Content-Length or while reading, and are not retried, so a hostile
-mirror cannot make the client buffer arbitrary amounts before the hash check.
-
-Review (2026-11-08), fixes in the prototype:
-- **Version 3832 was wrong in every earlier repository.** `updates_faf_files.csv` has two rows for
-  fileId 18 / 3832: `projectiles_3832.nx2` (row 2657, not a zip) and `projectiles.3832.nx2`
-  (row 2658). `current_rows` (then in `proto.rs`) kept the first on the tie, the broken part had no items and
-  was dropped, so 3832 shipped **0 projectile entries** (`work/repo-chainall`, `work/repo-signed`).
-  `verify` shares `plan()`, so the "197/197 byte-identical" result above did not catch it. Now
-  `faf::read_rows` keeps the highest row id per (fileId, version) for every resolver, and `plan()`
-  fails on a mounted part that is missing or not a zip. 3832 republished: 625 projectile
-  entries, byte-identical on both editions.
-- Client hardening: manifests are validated before use (hashes `sha256:<64 hex>`, entry paths
-  relative without `..`, archive names without `/`, recipe shape per codec, size cap 1 GiB), so a
-  bad manifest cannot write outside the tree, even with `--insecure`. Retail reads and store
-  contents are hash-checked (a changed retail file or a damaged hard-linked tree file used to go
-  into the store under the wrong hash); damaged store files are rebuilt. The retail index is
-  rescanned when the work dir is used with a different retail root. An exclusive lock on
-  `<work>/.lock` serialises installs; leftover temp files are removed; all writes are atomic.
-- Resolver: path-dependent "unreachable" results (a cycle cut) were memoised and could make a
-  reachable node look unbuildable later; they are no longer memoised (unit test).
-- Signing: the index sequence is strictly increasing (`max(now, previous + 1)`; same-second
-  publishes used to repeat it), the index lists every manifest in the repository (the unsigned one
-  used to list only the last run), publish checks that the release key is delegated in `keys.json`
-  under the same repo id, `verify_strict` is used, format fields are checked, and `trust.json`
-  keeps the highest sequence per repo id.
-- Publish: blobs and manifests are written atomically (a crash used to leave truncated blobs that
-  later runs skipped as present); `push` skips temp files. Compliance index keeps one source per
-  window and edition, so dictionary repair finds an edition's own file.
+**Still open.** Launching the game from a tree (generated init, non-part files such as
+`init_faf.lua` and DLLs); exact patch literals instead of the window lower bound; HDiffPatch
+comparison; reverse and skip manifest deltas; previous-version chains for overlay files; key
+revocation and root rotation.
 
 ## 5. Test field (Rust)
 
