@@ -42,12 +42,37 @@ fn a_tree_equal_to_the_shipped_files_gives_the_same_manifest() {
     // 102 as the deployment would have built it from the repo: the current lua and units parts + init
     let t = tree(&w, "tree-102", &["lua.101.nx2", "units.102.nx2"], "init_faf.102.lua");
     let mut inp = w.inputs.clone();
-    inp.releases = vec![Release { version: 102, dir: t, exe: None }];
+    inp.releases = vec![Release { version: 102, source: t, exe: None }];
     let repo2 = w.root.join("repo-tree");
     std::fs::create_dir_all(&repo2).unwrap();
     std::fs::copy(w.repo.join("keys.json"), repo2.join("keys.json")).unwrap();
     publish::publish(&inp, &repo2, &w.publish_config(&[100, 101, 102])).unwrap();
     assert_eq!(std::fs::read(repo2.join("channels/stable/manifests/102.json")).unwrap(), legacy102, "same content, same manifest");
+
+    // the same tree as a zip (what `git archive --format=zip` gives; directory entries included)
+    let zp = w.root.join("tree-102.zip");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+    let dir = &inp.releases[0].source;
+    for e in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name().into_iter().map(|e| e.unwrap()) {
+        let name = e.path().strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+        if e.file_type().is_dir() {
+            z.add_directory(format!("{name}/"), zip::write::SimpleFileOptions::default()).unwrap();
+        } else {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, &std::fs::read(e.path()).unwrap()).unwrap();
+        }
+    }
+    z.finish().unwrap();
+    let mut inz = w.inputs.clone();
+    inz.releases = vec![Release { version: 102, source: zp, exe: None }];
+    let repo3 = w.root.join("repo-zip");
+    std::fs::create_dir_all(&repo3).unwrap();
+    std::fs::copy(w.repo.join("keys.json"), repo3.join("keys.json")).unwrap();
+    publish::publish(&inz, &repo3, &w.publish_config(&[100, 101, 102])).unwrap();
+    assert_eq!(std::fs::read(repo3.join("channels/stable/manifests/102.json")).unwrap(), legacy102, "a zip of the tree, same manifest");
+    let work = w.work("zip");
+    install(&w, &repo3, &work, 102);
+    assert!(verify(&inz, &w.gog, &work, "stable", 102).unwrap().ok(), "verify reads the parts and the init from the zip");
 }
 
 #[test]
@@ -61,7 +86,7 @@ fn a_new_version_from_a_tree() {
     std::fs::create_dir_all(t.join("props")).unwrap(); // a folder without a part: not shipped
     std::fs::write(t.join("props/p.bp"), b"x").unwrap();
     let mut inp = w.inputs.clone();
-    inp.releases = vec![Release { version: 103, dir: t, exe: None }];
+    inp.releases = vec![Release { version: 103, source: t, exe: None }];
     publish::publish(&inp, &w.repo, &w.publish_config(&[101, 102, 103])).unwrap();
 
     let work = w.work("gog");

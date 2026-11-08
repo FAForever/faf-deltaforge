@@ -159,10 +159,11 @@ invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NE
 - `publish`: `--channel` (default `stable`) and `--keep N` (retention, default 0 = keep all). A
   directory with the layout from before channels (`index.json` at the top) is refused: publish into a
   new one. Manifests a channel already has are never changed unless `--rewrite` is given.
-- `--release <version>=<dir>[:<exe>]` (repeatable, `publish` and `verify`): a version from an fa repo
-  tree instead of the legacy files, e.g. `git -C ../fa archive 3719 | tar -x -C work/fa-3719` and
-  `--release 3719=work/fa-3719`. Folders become parts as in the deployment; missing folders and a
-  missing exe keep the previous version's.
+- `--release <version>=<dir|zip>[:<exe>]` (repeatable, `publish` and `verify`): a version from an fa
+  repo tree instead of the legacy files, e.g. `git -C ../fa archive --format=zip -o $PWD/work/fa-3719.zip 3719`
+  and `--release 3719=work/fa-3719.zip`. Prefer zips: they are read in place, while an unpacked tree
+  costs thousands of files (inodes) per version. Folders become parts as in the deployment; missing
+  folders and a missing exe keep the previous version's.
 - `install`: `--pubkey <root public key>` is required (or `--insecure` for development).
   `--channel` (default `stable`), `--version` (default: the channel's newest). `--cache-mb` limits the
   content store (default 3072, 0 = unlimited), `--keep-trees` the number of version trees kept per

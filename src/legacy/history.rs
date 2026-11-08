@@ -46,17 +46,24 @@ pub struct Part {
     pub items: Vec<Item>,
     /// a release folder instead of a zip: the file of each entry index ([`Release`])
     pub files: Option<Vec<PathBuf>>,
+    /// a loose file (init) stored as this entry of the zip named by the row ([`Release`] from a zip)
+    pub entry: Option<u32>,
 }
 
 impl Part {
     /// A part read from a release folder: (lowercase path, crc, size, index) and the file per index.
     pub(super) fn folder(file_size: u64, names: Vec<(String, u32, u64, u32)>, files: Vec<PathBuf>) -> Part {
-        Part { on_disk: true, md5_ok: None, file_size, is_zip: false, names, items: vec![], files: Some(files) }
+        Part { on_disk: true, md5_ok: None, file_size, is_zip: false, names, items: vec![], files: Some(files), entry: None }
     }
 
-    /// A loose file of a release (init file, exe): no entries.
-    pub(super) fn loose() -> Part {
-        Part { on_disk: true, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![], files: None }
+    /// A part made of some entries of a release zip (the row names the zip).
+    pub(super) fn zip_entries(names: Vec<(String, u32, u64, u32)>) -> Part {
+        Part { on_disk: true, md5_ok: None, file_size: names.iter().map(|n| n.2).sum(), is_zip: true, names, items: vec![], files: None, entry: None }
+    }
+
+    /// A loose file of a release (init file, exe): no entries; `entry` if it is inside the release zip.
+    pub(super) fn loose(entry: Option<u32>) -> Part {
+        Part { on_disk: true, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![], files: None, entry }
     }
 
     /// Whether the engine can mount it (a readable zip or a release folder).
@@ -137,7 +144,7 @@ fn load_baseline(paths: &[std::path::PathBuf]) -> Result<Vec<Entry>> {
 
 fn load_part(dir: &Path, name: &str, want_md5: &str, check_md5: bool) -> Part {
     let p = dir.join(name);
-    let mut part = Part { on_disk: false, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![], files: None };
+    let mut part = Part { on_disk: false, md5_ok: None, file_size: 0, is_zip: false, names: vec![], items: vec![], files: None, entry: None };
     let Ok(f) = File::open(&p) else { return part };
     part.on_disk = true;
     part.file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -186,6 +193,15 @@ pub struct Model {
 }
 
 impl Model {
+    /// The bytes of a loose file row (init file, exe), wherever it is stored.
+    pub fn read_loose(&self, dir: &Path, row: usize) -> Result<Vec<u8>> {
+        let p = dir.join(&self.rows[row].name);
+        match self.parts[row].entry {
+            Some(i) => PartReader::Zip(zip::ZipArchive::new(BufReader::new(File::open(&p).with_context(|| p.display().to_string())?))?).read(i),
+            None => std::fs::read(&p).with_context(|| p.display().to_string()),
+        }
+    }
+
     /// Open the part of row `row` for reading entries (`dir`: the legacy directory; release rows carry
     /// absolute paths).
     pub fn open_part(&self, dir: &Path, row: usize) -> Result<PartReader<'_>> {
@@ -234,7 +250,7 @@ pub fn build(dir: &Path, files_csv: &Path, logical_csv: &Path, baselines: &[std:
         rows.retain(|_| *k.next().unwrap());
         let mut k = keep.iter();
         parts.retain(|_| *k.next().unwrap());
-        eprintln!("release {} from {}: {} files", rel.version, rel.dir.display(), add.iter().map(|(_, p)| p.names.len()).sum::<usize>());
+        eprintln!("release {} from {}: {} files", rel.version, rel.source.display(), add.iter().map(|(_, p)| p.names.len()).sum::<usize>());
         for (r, p) in add {
             rows.push(r);
             parts.push(p);

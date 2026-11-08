@@ -410,9 +410,11 @@ Develop produces garbage with every build that falls out of retention. The repos
 blobs for the retained builds, not for the whole history.
 
 **Releases from the fa repo.** New releases have no legacy files or MD5 rows. `publish --release
-<version>=<dir>` takes a source tree instead (e.g. `git archive <tag>`): each top-level folder that has
-a part in `updates_faf.csv` becomes that part, as the deployment zips it, and `init_faf.lua` becomes the
-init file. A part whose folder the tree lacks is not supplied, so the previous one stays current. That
+<version>=<source>` takes a source tree instead: a directory, or better a zip of it
+(`git archive --format=zip <tag>`). Each top-level folder that has a part in `updates_faf.csv` becomes
+that part, as the deployment zips it, and `init_faf.lua` becomes the init file. From a zip, parts are
+read in place from its central directory, like the legacy zips. That matters: unpacking about 6,000
+files per version exhausted the test machine's inodes after 106 versions; a zip costs one file. A part whose folder the tree lacks is not supplied, so the previous one stays current. That
 also matches the deployment: `modules` left the fa repo long ago, but every version up to 3840 still
 mounts `modules.3677.nxt`. The first test run, which treated a release as a full snapshot, missed
 exactly those 14 files.
@@ -436,12 +438,37 @@ inputs).
   0.01 MB of content. After all rounds, stable 3719 still installs from scratch from the mirror and
   verifies.
 
-**Deferred: patch bases across channels.** A develop build should also patch against the latest
-stable release, since most develop files equal stable or differ slightly. That needs the publisher to
-take earlier content from the repository instead of from one input run. Until then a develop CI run
-includes the retained window of builds. Develop builds also have no exe of their own yet (the fa repo
-does not contain it): without `:<exe>` in `--release`, the newest legacy exe applies. The develop test
-uses the tree's `init_faf.lua`, because `init_fafdevelop.lua` is a developer-mode init.
+**Where the publisher runs: a Kubernetes CronJob on the FAF server** (decided Nov 2026), not CI. The
+job has everything mounted locally: the featured-mod files the existing deployment writes, the version
+table (database), the retail installs of every edition, and the repository. This shapes the next step:
+
+- *Input.* Production keeps the existing deployment: it writes the `.nx2` parts and
+  `updates_faf_files` rows, and the job turns new rows into repository versions (the legacy importer,
+  reading the database instead of the CSV export and checking the MD5 of each new row). The git-tree
+  importer remains as an independent check, and as the path if the `.nx2` deployment is retired.
+- *Incremental update mode.* Each run publishes only the versions the source has and the channel does
+  not, against the newest published version as the base. Earlier contents come from the local files
+  and earlier manifests from the local repository, so there is no "republish the full list or window"
+  any more. Jobs are made only for new contents. The exe patches from the base build, and the aux nodes
+  are taken from the base's manifest (no new retail anchor).
+- *Fast no-op.* The job runs every few minutes and must exit in seconds when nothing changed: highest
+  row id for stable, a content fingerprint of the current files for develop.
+- *fafdevelop.* Its files are overwritten in place. When they differ from the head build, the job
+  publishes the next build number, applies retention and runs gc. Develop builds also patch against
+  the stable base, since both are local.
+- *Single writer.* `concurrencyPolicy: Forbid` plus a lock file on the repository volume (for manual
+  runs). If the repository directory is served directly (web server or CDN in front), `push` is not
+  needed in production and gc runs on the directory.
+- *State on volumes.* The gate's retail window index (2.2 GB, rebuilt on every run today) is kept on a
+  persistent volume; retail does not change.
+- *Keys.* Release keys as Kubernetes Secrets, one CronJob per channel with its own key; the root key
+  stays offline.
+- *Legal.* Retail installs on the FAF server are read, never served; this belongs in the same review
+  as the leak budgets.
+
+Still open independently of that: develop builds have no exe of their own yet (the fa repo does not
+contain it); without `:<exe>` in `--release` the newest legacy exe applies. The develop test uses the
+tree's `init_faf.lua`, because `init_fafdevelop.lua` is a developer-mode init.
 
 ## 5. Test field (Rust)
 

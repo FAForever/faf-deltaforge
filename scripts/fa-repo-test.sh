@@ -12,8 +12,9 @@
 #   scripts/fa-repo-test.sh
 #   FA=../fa TAGS=3718,3719 KEEP=2 scripts/fa-repo-test.sh
 #
-# Reads the fa repo only through `git archive` (no checkout, no fetch). Output in $OUT (default
-# work/fa-test); exported trees are kept in $OUT/trees between runs.
+# Reads the fa repo only through `git archive` (no checkout, no fetch). Each version is exported as one
+# zip (not unpacked: thousands of files per version exhaust inodes quickly). Output in $OUT (default
+# work/fa-test); the zips are kept in $OUT/trees between runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 FA=${FA:-../fa}
@@ -38,11 +39,11 @@ for r in repo repo-legacy; do
   $BIN delegate --root-key "$OUT/keys/root.key" --out "$OUT/$r/keys.json" \
     --release-pub "$OUT/keys/release.pub" --release-pub "$OUT/keys/ci.pub=develop" >/dev/null
 done
-export_tree() { # <ref> <dir>
-  [ -d "$2" ] && return
-  rm -rf "$2.tmp" && mkdir -p "$2.tmp"
-  git -C "$FA" archive "$1" | tar -x -C "$2.tmp"
-  mv "$2.tmp" "$2"
+export_tree() { # <ref> <zip>
+  [ -f "$2" ] && return
+  local out; out=$(realpath -m "$2")
+  git -C "$FA" archive --format=zip -o "$out.tmp" "$1"
+  mv "$out.tmp" "$out"
 }
 gate=(--max-leak "$MAX_LEAK" --leak-report "$OUT/leak_gate.csv")
 fail=0
@@ -50,8 +51,8 @@ fail=0
 echo "== stable: tags $TAGS from $FA"
 rel=()
 for t in ${TAGS//,/ }; do
-  export_tree "refs/tags/$t" "$OUT/trees/$t"
-  rel+=(--release "$t=$OUT/trees/$t")
+  export_tree "refs/tags/$t" "$OUT/trees/$t.zip"
+  rel+=(--release "$t=$OUT/trees/$t.zip")
 done
 $BIN publish --repo "$OUT/repo" --sign-key "$OUT/keys/release.key" "${gate[@]}" "${rel[@]}" | tail -1
 $BIN publish --repo "$OUT/repo-legacy" --versions "$TAGS" --sign-key "$OUT/keys/release.key" "${gate[@]}" | tail -1
@@ -78,8 +79,8 @@ build=20000
 window=()
 for c in $commits; do
   build=$((build + 1))
-  export_tree "$c" "$OUT/trees/dev-$build"
-  window+=("$build=$OUT/trees/dev-$build")
+  export_tree "$c" "$OUT/trees/dev-$build.zip"
+  window+=("$build=$OUT/trees/dev-$build.zip")
   [ ${#window[@]} -gt "$KEEP" ] && window=("${window[@]:1}")
   args=(); for w in "${window[@]}"; do args+=(--release "$w"); done
   echo "-- build $build = ${c:0:10} (window ${window[*]%%=*})"
@@ -88,7 +89,7 @@ for c in $commits; do
   $BIN gc --repo "$OUT/mirror" --delete --grace-hours 0 | tail -1
   $BIN gc --repo "$OUT/repo" --delete --grace-hours 0 >/dev/null
   $BIN install --repo "$OUT/mirror" --pubkey "$OUT/keys/root.pub" --retail "$STEAM" --work "$OUT/work-follower" --channel develop 2>/dev/null | sed 's/; tree .*//'
-  $BIN verify --retail "$STEAM" --work "$OUT/work-follower" --channel develop --version "$build" --release "$build=$OUT/trees/dev-$build" | grep -q " 0 wrong/missing, 0 extra" || { echo "VERIFY FAILED develop $build"; fail=1; }
+  $BIN verify --retail "$STEAM" --work "$OUT/work-follower" --channel develop --version "$build" --release "$build=$OUT/trees/dev-$build.zip" | grep -q " 0 wrong/missing, 0 extra" || { echo "VERIFY FAILED develop $build"; fail=1; }
   echo "   mirror: $(du -sm "$OUT/mirror" | cut -f1) MB, $(find "$OUT/mirror/blobs" -type f | wc -l) blobs"
 done
 

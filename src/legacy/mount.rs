@@ -78,10 +78,7 @@ pub fn plan(model: &Model, dir: &Path, v: u32, retail_scds: &[String]) -> Result
     // a version without an init mounts everything, but an init that cannot be read must not
     // silently become "mount everything"
     let text = match rows.get(&FILE_ID_INIT) {
-        Some(&ri) => {
-            let p = dir.join(&model.rows[ri].name);
-            std::fs::read_to_string(&p).with_context(|| format!("version {v}: init file {}", p.display()))?
-        }
+        Some(&ri) => String::from_utf8(model.read_loose(dir, ri).with_context(|| format!("version {v}: init file"))?).with_context(|| format!("version {v}: init file is not UTF-8"))?,
         None => String::new(),
     };
     let (swl, nwl) = (scd_whitelist(&text), nx2_whitelist(&text));

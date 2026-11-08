@@ -123,8 +123,9 @@ anchors; later builds are bsdiff patches from the previous build. This keeps ret
 repository to a few anchors.
 
 **Inputs.** Versions come from the legacy files (zips + version tables) or, with `--release
-<version>=<dir>[:<exe>]`, from a source tree (`legacy::release`): every top-level folder with a part in
-`updates_faf.csv` becomes that part, `init_faf.lua` the init file. Release rows replace the legacy rows
+<version>=<dir|zip>[:<exe>]`, from a source tree (`legacy::release`), a directory or a zip of it (read
+in place, one file per version): every top-level folder with a part in `updates_faf.csv` becomes that
+part, `init_faf.lua` the init file. Release rows replace the legacy rows
 of their version; parts whose folder the tree lacks keep the previous row, as the deployment does.
 Everything after the mount plan is the same for both.
 
@@ -305,6 +306,8 @@ seconds. Keep it covering every recipe kind when adding features.
   behind, previous-version chains for overlay files (only the exe has chains today), stored exe
   checkpoints to shorten fresh installs (1.3 GB peak memory over the full history).
 - **Key management.** Revocation, root rotation, threshold signatures.
-- **Cross-channel patch bases and per-build exes.** Develop builds patching against the latest stable
-  release, the publisher taking earlier content from the repository instead of one input run, and an
-  exe per develop build (DESIGN-NEXT.md 4.14).
+- **Publisher as a server CronJob.** An incremental update mode (only versions the channel lacks,
+  against the newest published one as base, from local files and the local repository), the version
+  table from the database, a fast no-op, fafdevelop builds on content change, develop patching against
+  stable, a lock file, and the retail window index on a persistent volume (DESIGN-NEXT.md 4.14).
+- **Per-build exes for develop** (the fa repo does not contain the exe).
