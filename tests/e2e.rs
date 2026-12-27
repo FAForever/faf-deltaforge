@@ -395,7 +395,9 @@ fn broken_retail_archives_stop_the_install() {
         let r = inst(100, false).unwrap(); // same content, new modification time: fine without --rescan
         assert_eq!((r.downloaded, r.copied), (0, 0));
     };
-    inst(100, false).unwrap();
+    let r = inst(100, false).unwrap();
+    let mounts: client::trees::Mounts = serde_json::from_slice(&std::fs::read(r.tree.join("mounts.json")).unwrap()).unwrap();
+    assert!(mounts.retail_archives.len() == 2 && mounts.retail_archives.iter().all(|a| a.exists()), "{:?}", mounts.retail_archives);
 
     // deleted: refused every time, not only the first time after the change, and --rescan does not help
     std::fs::remove_file(&units).unwrap();
@@ -459,15 +461,27 @@ fn any_language_archive_is_enough() {
     copy_dir(&w.steam, &root);
     let loc = |l: &str| root.join(format!("gamedata/loc_{l}.scd"));
     let mounted = ["loc_de.scd".to_string(), "units.scd".to_string()];
-    let check = |rescan: bool| client::retail_state::load(&root, &work, rescan).unwrap().check_mounted(&mounted);
+    let list = |rescan: bool| client::retail_state::load(&root, &work, rescan).unwrap().mounted(&mounted);
+    let check = |rescan: bool| {
+        let s = client::retail_state::load(&root, &work, rescan).unwrap();
+        s.check_mounted(&s.mounted(&mounted))
+    };
     assert!(err_text(check(false)).contains("loc_de.scd"), "no language at all");
     common::write_zip(&loc("us"), &[("loc/us/strings_db.lua", common::noise(80, 500))]);
     check(false).unwrap();
+    assert_eq!(list(false), ["loc_us.scd", "units.scd"], "the player's language, not the publisher's");
     common::write_zip(&loc("de"), &[("loc/de/strings_db.lua", common::noise(81, 500))]);
     check(false).unwrap();
+    assert_eq!(list(false), ["loc_de.scd", "loc_us.scd", "units.scd"]);
     std::fs::remove_file(loc("de")).unwrap();
     assert!(err_text(check(false)).contains("loc_de.scd is missing"), "it was there before");
     check(true).unwrap();
+    // the player's own language archive is watched although the manifest does not name it
+    std::fs::write(loc("us"), b"broken").unwrap();
+    assert!(err_text(check(false)).contains("loc_us.scd is damaged"));
+    // a version that mounts no language archive gets none
+    let s = client::retail_state::load(&root, &work, false).unwrap();
+    assert_eq!(s.mounted(&mounted[1..]), ["units.scd"]);
 }
 
 #[test]

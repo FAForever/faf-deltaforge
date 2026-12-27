@@ -104,7 +104,8 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     let (fetched, sequence, version) = fetch_manifest(repo, o)?;
     let m = fetched.manifest;
     // the game reads these archives itself: a perfect tree is no use if they are not intact
-    retail_state.check_mounted(&m.mounted_retail)?;
+    let mounted = retail_state.mounted(&m.mounted_retail);
+    retail_state.check_mounted(&mounted)?;
     let retail = retail_state.index;
     let store = Store::open(o.work)?;
 
@@ -124,7 +125,7 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         store.put(&e.hash, &out)
     })?;
 
-    let tree = trees::build(&m, o.channel, &store, o.work, o.retail_root)?;
+    let tree = trees::build(&m, &mounted, o.channel, &store, o.work, o.retail_root)?;
     let c = trees::cleanup(o.work, &store, o.channel, version, o.keep_trees, o.cache_limit)?;
     let r = InstallReport {
         channel: o.channel.to_string(),

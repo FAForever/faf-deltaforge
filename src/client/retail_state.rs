@@ -161,17 +161,27 @@ fn update(root: &Path, entries: Vec<Entry>, old: Stamps, now: Stamps) -> (Vec<En
 }
 
 impl RetailState {
-    /// Fail if an archive the engine mounts for this version is not there or not what it was. The list
-    /// covers all editions the publisher knows, including their languages: of the `loc_*.scd` archives a
-    /// player needs one, whichever it is.
+    /// The archives to mount for this player, in mount order. A manifest names the language archives
+    /// (`loc_*.scd`) of the publisher's editions; a player has those of their own edition, so these take
+    /// their place. A player without any keeps the manifest's list, which [`Self::check_mounted`] refuses.
+    pub fn mounted(&self, manifest: &[String]) -> Vec<String> {
+        let is_loc = |a: &&String| a.starts_with("loc_");
+        let own: Vec<String> = self.index.archives.keys().filter(is_loc).cloned().collect();
+        if own.is_empty() || !manifest.iter().any(|a| is_loc(&a)) {
+            return manifest.to_vec();
+        }
+        let mut v: Vec<String> = manifest.iter().filter(|a| !is_loc(a)).cloned().chain(own).collect();
+        v.sort();
+        v
+    }
+
+    /// Fail if one of these archives ([`Self::mounted`]) is not there or not what it was.
     pub fn check_mounted(&self, mounted: &[String]) -> Result<()> {
-        let is_loc = |a: &str| a.starts_with("loc_");
-        let has_loc = self.index.archives.keys().any(|a| is_loc(a));
         let mut bad = vec![];
         for a in mounted {
             match self.problems.get(a) {
                 Some(p) => bad.push(format!("gamedata/{a} {p}")),
-                None if !self.index.archives.contains_key(a) && !(is_loc(a) && has_loc) => bad.push(format!("gamedata/{a} is missing or cannot be read")),
+                None if !self.index.archives.contains_key(a) => bad.push(format!("gamedata/{a} is missing or cannot be read")),
                 None => {}
             }
         }
