@@ -30,4 +30,21 @@ fn analyses_run_on_the_synthetic_game() {
     // compliance found the derived new-path texture and names its retail source
     let derived = std::fs::read_to_string(out.join("derived_sources.csv")).unwrap();
     assert!(derived.lines().any(|l| l.starts_with("units/new.dds,") && l.contains("units/t1.dds")), "{derived}");
+    let header = |out: &std::path::Path| std::fs::read_to_string(out.join("compliance.csv")).unwrap().lines().next().unwrap().to_string();
+    assert_eq!(header(&out), "path,class,size,first_version,steam_windows,steam_bytes,gog_windows,gog_bytes");
+}
+
+/// `compliance` prepares a publish, which works with any number of editions.
+#[test]
+fn compliance_runs_with_one_edition() {
+    let w = World::new("one-edition");
+    let mut i = w.inputs.clone();
+    i.baselines.truncate(1);
+    i.roots.truncate(1);
+    analysis::compliance::run(&i, &w.root, 8, 256, 2).unwrap();
+    let csv = std::fs::read_to_string(w.root.join("compliance.csv")).unwrap();
+    assert!(csv.starts_with("path,class,size,first_version,edition0_windows,edition0_bytes\n"), "{csv}");
+    assert!(csv.lines().all(|l| l.split(',').count() == 6), "{csv}");
+    let derived = std::fs::read_to_string(w.root.join("derived_sources.csv")).unwrap();
+    assert!(derived.lines().any(|l| l.starts_with("units/new.dds,")), "{derived}");
 }
