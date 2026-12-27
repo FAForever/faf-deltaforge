@@ -65,8 +65,9 @@ pub fn tree_dir(work: &Path, channel: &str, version: u32) -> PathBuf {
     trees_dir(work).join(channel).join(version.to_string())
 }
 
-/// Build the tree of `m` in `channel`: links (or copies) from the store, then mounts.json last.
-pub fn build(m: &Manifest, channel: &str, store: &Store, work: &Path, retail_root: &Path) -> Result<PathBuf> {
+/// Build the tree of `m` in `channel`: links (or copies) from the store, then mounts.json last. `mounted`:
+/// the retail archives of this player to mount.
+pub fn build(m: &Manifest, mounted: &[String], channel: &str, store: &Store, work: &Path, retail_root: &Path) -> Result<PathBuf> {
     let tree = tree_dir(work, channel, m.version);
     if tree.exists() {
         remove(&tree)?;
@@ -94,7 +95,7 @@ pub fn build(m: &Manifest, channel: &str, store: &Store, work: &Path, retail_roo
         version: m.version,
         overlay: tree.clone(),
         retail_root: retail_root.into(),
-        retail_archives: m.mounted_retail.iter().map(|a| retail_root.join("gamedata").join(a)).collect(),
+        retail_archives: mounted.iter().map(|a| retail_root.join("gamedata").join(a)).collect(),
         contents,
     };
     crate::util::write_atomic(&tree.join(MOUNTS_FILE), &serde_json::to_vec_pretty(&mounts)?)?;

@@ -183,7 +183,8 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
    modification time of all retail files with the last scan and reads those that differ
    (`client::retail_state`). If an archive the version mounts is missing, damaged or has other content,
    the install stops before it builds anything; `--rescan` accepts other content, not a missing or damaged
-   archive. A launcher has to run `install` before every start to get this check.
+   archive. Of the language archives (`loc_*.scd`) the player's own are mounted and checked, whatever the
+   manifest lists. A launcher has to run `install` before every start to get this check.
 3. **Index**: `keys.json` must be signed by the root key, the channel's `index.json` by a key it
    delegates for that channel; repo ids and channel match, neither expired, sequences not lower than
    the highest seen (`trust.json`: keys.json per repository, the index per repository and channel). Without `--version` the client
