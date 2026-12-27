@@ -254,7 +254,8 @@ invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NE
 - `install`: `--pubkey <root public key>` is required (or `--insecure` for development).
   `--channel` (default `stable`), `--version` (default: the channel's newest). `--cache-mb` limits the
   content store (default 3072, 0 = unlimited), `--keep-trees` the number of version trees kept per
-  channel (default 3); `--rescan` re-indexes the retail install.
+  channel (default 3); `--rescan` re-indexes the whole retail install and accepts
+  retail archives whose content changed.
 - Persisted settings: `faf-deltaforge config set|unset|show|path` (see "Configuration" below).
 - `delegate`: `--release-pub <key>[=<channel>,...]`, repeatable; without channels a key may sign all.
 - `<repo>` is a directory, `http(s)://host/base` or `s3://bucket/prefix`. For S3 give `--s3-endpoint`

@@ -3,10 +3,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use walkdir::WalkDir;
 
 use crate::util::{content_hash, content_hash_reader, describe_loc, read_file_or_entry};
@@ -60,20 +60,29 @@ fn scan_file(root: &Path, p: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// Every loose file and archive entry under `root`, sorted. Unreadable files are reported and skipped.
-pub fn scan_entries(root: &Path) -> Result<Vec<Entry>> {
-    let files: Vec<PathBuf> = WalkDir::new(root).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect();
-    let results: Vec<_> = files.par_iter().map(|p| scan_file(root, p).map_err(|e| (p, e))).collect();
-    let mut all = vec![];
+/// Every file under `root`, relative to it (forward slashes).
+pub fn list_files(root: &Path) -> Vec<String> {
+    let rel = |p: &Path| p.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+    WalkDir::new(root).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).filter_map(|e| rel(e.path())).collect()
+}
+
+/// The loose files and archive entries of `files` (relative to `root`), sorted, and the files that could
+/// not be read.
+pub fn scan_files(root: &Path, files: Vec<String>) -> (Vec<Entry>, HashSet<String>) {
+    let results: Vec<_> = files.into_par_iter().map(|f| scan_file(root, &root.join(&f)).map_err(|e| (f, e))).collect();
+    let (mut all, mut failed) = (vec![], HashSet::new());
     for r in results {
         match r {
             Ok(v) => all.extend(v),
             // an unreadable file is left out (its content cannot be a patch source), but say so
-            Err((p, e)) => log::warn!("skipping {}: {e:#}", p.display()),
+            Err((f, e)) => {
+                log::warn!("skipping {}: {e:#}", root.join(&f).display());
+                failed.insert(f);
+            }
         }
     }
     all.sort_by(|a, b| (&a.file, &a.entry).cmp(&(&b.file, &b.entry)));
-    Ok(all)
+    (all, failed)
 }
 
 pub fn write_inventory(entries: &[Entry], out: &Path) -> Result<()> {
@@ -94,7 +103,7 @@ pub fn read_inventory(p: &Path) -> Result<Vec<Entry>> {
 
 /// `scan-retail`: write the inventory of `root` to `out`.
 pub fn scan(root: &Path, out: &Path) -> Result<()> {
-    let all = scan_entries(root)?;
+    let (all, _) = scan_files(root, list_files(root));
     write_inventory(&all, out)?;
     log::info!("{} entries -> {}", all.len(), out.display());
     Ok(())

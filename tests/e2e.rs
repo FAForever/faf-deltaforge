@@ -377,6 +377,99 @@ fn client_handles_damage_and_hostile_input() {
     assert!(!w.root.join("escaped.txt").exists());
 }
 
+/// The game reads the mounted retail archives itself, so an install must not succeed when one of them is
+/// not intact, even if every overlay file is already in the store.
+#[test]
+fn broken_retail_archives_stop_the_install() {
+    let w = World::new("retail");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    let copy = w.root.join("steam-copy");
+    copy_dir(&w.steam, &copy);
+    let (work, key) = (w.work("a"), w.root_key());
+    let inst = |v: u32, rescan: bool| client::install(&local, &InstallOptions { retail_root: &copy, work: &work, channel: "stable", version: Some(v), cache_limit: 0, rescan, keep_trees: 0, root_key: Some(&key) });
+    let (units, old) = (copy.join("gamedata/units.scd"), copy.join("gamedata/old.scd"));
+    let (good_units, good_old) = (std::fs::read(&units).unwrap(), std::fs::read(&old).unwrap());
+    let restore = || {
+        std::fs::write(&units, &good_units).unwrap();
+        let r = inst(100, false).unwrap(); // same content, new modification time: fine without --rescan
+        assert_eq!((r.downloaded, r.copied), (0, 0));
+    };
+    inst(100, false).unwrap();
+
+    // deleted: refused every time, not only the first time after the change, and --rescan does not help
+    std::fs::remove_file(&units).unwrap();
+    for rescan in [false, false, true, false] {
+        let e = err_text(inst(100, rescan));
+        assert!(e.contains("gamedata/units.scd is missing") && e.contains("Verify your game files"), "{e}");
+    }
+    restore();
+
+    // one damaged byte in a file only retail has (units/u1.bp is not in the overlay)
+    let mut bad = good_units.clone();
+    let n = bad.len();
+    let at = n - n / 100; // inside u1.bp, the last and small entry
+    bad[at - 500] ^= 1;
+    std::fs::write(&units, &bad).unwrap();
+    for rescan in [false, false, true, false] {
+        let e = err_text(inst(100, rescan));
+        assert!(e.contains("gamedata/units.scd") && e.contains("cannot be read"), "{e}");
+    }
+    restore();
+
+    // readable, but other content: refused until the user accepts it
+    common::write_zip(&units, &[("units/t1.dds", common::noise(6, 120_000)), ("units/u1.bp", common::noise(70, 3_000))]);
+    for _ in 0..2 {
+        let e = err_text(inst(100, false));
+        assert!(e.contains("gamedata/units.scd changed since it was indexed") && e.contains("--rescan"), "{e}");
+    }
+    inst(100, true).unwrap();
+    inst(100, false).unwrap();
+    std::fs::write(&units, &good_units).unwrap();
+    inst(100, true).unwrap();
+
+    // an archive this version does not mount is no obstacle, but it stays known for versions that do
+    std::fs::remove_file(&old).unwrap();
+    inst(102, false).unwrap();
+    assert!(err_text(inst(100, false)).contains("gamedata/old.scd is missing"));
+    std::fs::write(&old, &good_old).unwrap();
+    inst(100, false).unwrap();
+
+    // loose files may come, change and go (e.g. maps)
+    let map = copy.join("maps/x/x.scmap");
+    std::fs::create_dir_all(map.parent().unwrap()).unwrap();
+    for content in [&b"one"[..], b"other"] {
+        std::fs::write(&map, content).unwrap();
+        inst(100, false).unwrap();
+    }
+    std::fs::remove_file(&map).unwrap();
+    inst(100, false).unwrap();
+
+    // a work dir from before the stamps is scanned again and then works
+    std::fs::remove_file(work.join("retail_index.stamps.json")).unwrap();
+    inst(100, false).unwrap();
+    assert!(work.join("retail_index.stamps.json").exists());
+}
+
+/// Manifests list the language archives of the publisher's editions; a player has those of their own.
+#[test]
+fn any_language_archive_is_enough() {
+    let w = World::new("lang");
+    let (work, root) = (w.work("a"), w.root.join("steam-copy"));
+    copy_dir(&w.steam, &root);
+    let loc = |l: &str| root.join(format!("gamedata/loc_{l}.scd"));
+    let mounted = ["loc_de.scd".to_string(), "units.scd".to_string()];
+    let check = |rescan: bool| client::retail_state::load(&root, &work, rescan).unwrap().check_mounted(&mounted);
+    assert!(err_text(check(false)).contains("loc_de.scd"), "no language at all");
+    common::write_zip(&loc("us"), &[("loc/us/strings_db.lua", common::noise(80, 500))]);
+    check(false).unwrap();
+    common::write_zip(&loc("de"), &[("loc/de/strings_db.lua", common::noise(81, 500))]);
+    check(false).unwrap();
+    std::fs::remove_file(loc("de")).unwrap();
+    assert!(err_text(check(false)).contains("loc_de.scd is missing"), "it was there before");
+    check(true).unwrap();
+}
+
 #[test]
 fn compliance_gate_blocks_leaking_recipes() {
     let w = World::new("gate");

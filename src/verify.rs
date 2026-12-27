@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::client::load_retail_index;
+use crate::client::retail_state;
 use crate::legacy::mount::{plan, winners};
 use crate::legacy::Inputs;
 use crate::repo::format::{EXE_PATH, MOUNTS_FILE};
@@ -70,8 +70,10 @@ impl VerifyReport {
 pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, version: u32) -> Result<VerifyReport> {
     let dir = &inp.legacy_dir;
     let model = inp.model(false)?;
-    let retail = load_retail_index(retail_root, work, false)?;
+    let state = retail_state::load(retail_root, work, false)?;
+    let retail = &state.index;
     let pl = plan(&model, dir, version, &retail.archive_names())?;
+    state.check_mounted(&pl.scds)?;
     let tree = work.join("trees").join(channel).join(version.to_string());
 
     // reference: hash of every winning FAF item, read straight from the zips
