@@ -5,20 +5,20 @@
 //! [`install`]: verify the signed index and the manifest, then for every overlay entry take it from the
 //! store or build it with the cheapest recipe ([`resolver`]), store it, hard-link the version's tree,
 //! write `mounts.json`, and evict old store contents above the cache limit.
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use ed25519_dalek::VerifyingKey;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::legacy::retail::{scan_entries, write_inventory, RetailIndex, RETAIL_EXE};
 use crate::repo::format::{check_channel, index_key, Node, MAX_CONTENT};
 use crate::repo::{sign, Repo};
-use crate::util::{mb, write_atomic};
+use crate::util::mb;
 
 pub mod manifest;
 pub mod resolver;
+pub mod retail_state;
 pub mod store;
 pub mod trees;
 
@@ -35,7 +35,7 @@ pub struct InstallOptions<'a> {
     /// content store limit in bytes, 0 = unlimited. Contents no kept tree references are evicted first;
     /// if that is not enough, the oldest trees (never the current one) are removed
     pub cache_limit: u64,
-    /// rescan the retail install even if an index exists
+    /// scan the whole retail install again and accept it as it is, even if an index exists
     pub rescan: bool,
     /// keep the trees of this many most recently installed versions per channel (the current one
     /// always), 0 = no count limit; a removed tree's files stay in the store unless evicted, so it is
@@ -100,9 +100,12 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     let t0 = std::time::Instant::now();
     check_channel(o.channel)?;
     let _lock = WorkLock::acquire(o.work)?;
-    let retail = load_retail_index(o.retail_root, o.work, o.rescan)?;
+    let retail_state = retail_state::load(o.retail_root, o.work, o.rescan)?;
     let (fetched, sequence, version) = fetch_manifest(repo, o)?;
     let m = fetched.manifest;
+    // the game reads these archives itself: a perfect tree is no use if they are not intact
+    retail_state.check_mounted(&m.mounted_retail)?;
+    let retail = retail_state.index;
     let store = Store::open(o.work)?;
 
     // same content at several paths is built once
@@ -170,24 +173,4 @@ fn fetch_manifest(repo: &Repo, o: &InstallOptions) -> Result<(manifest::Fetched,
             Ok((manifest::fetch_insecure(repo, o.channel, v)?, None, v))
         }
     }
-}
-
-/// Inventory of the retail install, cached in the work dir. A work dir reused with another install
-/// (or `rescan`) is rescanned.
-pub fn load_retail_index(root: &Path, work: &Path, rescan: bool) -> Result<RetailIndex> {
-    std::fs::create_dir_all(work)?;
-    let idx = work.join("retail_index.jsonl");
-    let root_file = work.join("retail_index.root");
-    let root_s = std::fs::canonicalize(root).with_context(|| format!("retail root {}", root.display()))?.to_string_lossy().into_owned();
-    let same_root = std::fs::read_to_string(&root_file).is_ok_and(|r| r == root_s);
-    if rescan || !idx.exists() || !same_root {
-        log::info!("indexing retail install {} ...", root.display());
-        let entries = scan_entries(root)?;
-        if !entries.iter().any(|e| e.entry.is_none() && e.file.eq_ignore_ascii_case(RETAIL_EXE)) {
-            bail!("{} does not look like a Forged Alliance install (no {RETAIL_EXE})", root.display());
-        }
-        write_inventory(&entries, &idx)?;
-        write_atomic(&root_file, root_s.as_bytes())?;
-    }
-    RetailIndex::load(&idx)
 }

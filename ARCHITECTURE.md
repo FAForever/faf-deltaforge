@@ -179,7 +179,11 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
 
 1. **Lock** `<work>/.lock` (one install at a time per work dir).
 2. **Retail index**: inventory of the player's install (every loose file and archive entry with its
-   hash), cached; rescanned if the work dir is used with another install.
+   hash), cached; rescanned if the work dir is used with another install. Every install compares size and
+   modification time of all retail files with the last scan and reads those that differ
+   (`client::retail_state`). If an archive the version mounts is missing, damaged or has other content,
+   the install stops before it builds anything; `--rescan` accepts other content, not a missing or damaged
+   archive. A launcher has to run `install` before every start to get this check.
 3. **Index**: `keys.json` must be signed by the root key, the channel's `index.json` by a key it
    delegates for that channel; repo ids and channel match, neither expired, sequences not lower than
    the highest seen (`trust.json`: keys.json per repository, the index per repository and channel). Without `--version` the client
@@ -206,6 +210,7 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
 ```
 .lock                       held during an install
 retail_index.jsonl (.root)  inventory of the retail install (and which install it is)
+retail_index.stamps.json    size and modification time of every retail file at its last scan
 trust.json                  highest sequences seen: keys.json per repo id, index per repo id and channel
 manifests/<c>/<v>.json      per channel the 8 most recently used verified manifests (delta bases)
 store/<sha256 hex>          every built content, uncompressed, named by hash; shared by channels
