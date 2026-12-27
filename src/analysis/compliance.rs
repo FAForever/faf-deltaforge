@@ -73,12 +73,15 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64, min_cover: u64, min_windows: usi
         .collect::<Result<_>>()?;
 
     // --- 4. report
+    // the two editions of the test field by name, any other number of baselines by position
+    let names: Vec<String> = if editions.len() == 2 { vec!["steam".into(), "gog".into()] } else { (0..editions.len()).map(|e| format!("edition{e}")).collect() };
+    let per_edition = |f: &dyn Fn(usize, &str) -> String, sep: &str| names.iter().enumerate().map(|(e, n)| f(e, n)).collect::<Vec<_>>().join(sep);
     let mut w = BufWriter::new(File::create(out.join("compliance.csv"))?);
-    writeln!(w, "path,class,size,first_version,steam_windows,steam_bytes,gog_windows,gog_bytes")?;
+    writeln!(w, "path,class,size,first_version,{}", per_edition(&|_, n| format!("{n}_windows,{n}_bytes"), ","))?;
     let cls = |c: Class| if c == Class::New { "new" } else { "modified" };
     for r in &res {
         if r.cov.iter().any(|c| *c > 0) {
-            writeln!(w, "{},{},{},{},{},{},{},{}", id_names[r.item.path as usize], cls(r.item.class), r.item.size, r.ver, r.win[0], r.cov[0], r.win[1], r.cov[1])?;
+            writeln!(w, "{},{},{},{},{}", id_names[r.item.path as usize], cls(r.item.class), r.item.size, r.ver, per_edition(&|e, _| format!("{},{}", r.win[e], r.cov[e]), ","))?;
         }
     }
     drop(w);
@@ -90,7 +93,7 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64, min_cover: u64, min_windows: usi
         let path = &id_names[r.item.path as usize];
         let own = |id: u32| srcs[id as usize].2.as_ref().is_some_and(|e| e.to_lowercase() == *path);
         let extra: Vec<&(u32, usize)> = r.tally.iter().filter(|(id, n)| *n >= min_windows && !own(*id)).take(3).collect();
-        let cover = r.cov[0].max(r.cov[1]);
+        let cover = r.cov.iter().copied().max().unwrap_or(0);
         let derived_new = r.item.class == Class::New && cover >= min_cover && !extra.is_empty();
         let extra_mod = r.item.class == Class::Modified && !extra.is_empty() && cover >= min_cover;
         if derived_new || extra_mod {
@@ -105,7 +108,7 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64, min_cover: u64, min_windows: usi
     for class in [Class::New, Class::Modified] {
         let rs: Vec<&Res> = res.iter().filter(|r| r.item.class == class).collect();
         println!("\n== {} contents ({} checked, {:.0} MB) ==", cls(class), rs.len(), mb(rs.iter().map(|r| r.item.size).sum()));
-        for (e, name) in ["steam", "gog"].iter().enumerate() {
+        for (e, name) in names.iter().enumerate() {
             let hit = |t: u64| rs.iter().filter(|r| r.cov[e] >= t).count();
             let tot: u64 = rs.iter().map(|r| r.cov[e]).sum();
             println!("  edition {name}: leaking >=64B: {}, >=1KB: {}, >=64KB: {}; covered bytes (lower bound) {:.1} MB", hit(64), hit(1024), hit(65536), mb(tot));
@@ -113,13 +116,13 @@ pub fn run(inp: &Inputs, out: &Path, mdiv: u64, min_cover: u64, min_windows: usi
         let mut top: Vec<&&Res> = rs.iter().collect();
         top.sort_by_key(|r| std::cmp::Reverse(r.cov.iter().max().copied().unwrap_or(0)));
         for r in top.iter().take(20).filter(|r| r.cov.iter().any(|c| *c > 0)) {
-            println!("    v{:<5} {:>9} B file, leak steam {:>9} B gog {:>9} B  {}", r.ver, r.item.size, r.cov[0], r.cov[1], id_names[r.item.path as usize]);
+            println!("    v{:<5} {:>9} B file, leak {}  {}", r.ver, r.item.size, per_edition(&|e, n| format!("{n} {:>9} B", r.cov[e]), " "), id_names[r.item.path as usize]);
         }
     }
-    let diff: Vec<&Res> = res.iter().filter(|r| r.item.class == Class::Modified && (r.cov[0] >= 64) != (r.cov[1] >= 64)).collect();
-    println!("\nmodified contents that leak in only one edition: {}", diff.len());
+    let diff: Vec<&Res> = res.iter().filter(|r| r.item.class == Class::Modified && r.cov.iter().any(|c| *c >= 64) && r.cov.iter().any(|c| *c < 64)).collect();
+    println!("\nmodified contents that leak in some editions only: {}", diff.len());
     for r in diff.iter().take(15) {
-        println!("    v{} steam {} B gog {} B {}", r.ver, r.cov[0], r.cov[1], id_names[r.item.path as usize]);
+        println!("    v{} {} {}", r.ver, per_edition(&|e, n| format!("{n} {} B", r.cov[e]), " "), id_names[r.item.path as usize]);
     }
     println!("wrote {}/compliance.csv", out.display());
     Ok(())
