@@ -63,6 +63,8 @@ pub struct Plan {
     pub faf: Vec<(String, usize)>,
     /// mounted retail archives (lowercase name under gamedata/), engine order
     pub scds: Vec<String>,
+    /// language archives (`loc_*.scd`) the init names, whether or not the retail editions have them
+    pub languages: Vec<String>,
 }
 
 impl Plan {
@@ -100,7 +102,9 @@ pub fn plan(model: &Model, dir: &Path, v: u32, retail_scds: &[String]) -> Result
     faf.sort();
     let mut scds: Vec<String> = retail_scds.iter().filter(|a| swl.as_ref().is_none_or(|s| s.contains(*a))).cloned().collect();
     scds.sort();
-    Ok(Plan { version: v, rows, faf, scds })
+    let mut languages: Vec<String> = swl.into_iter().flatten().filter(|a| a.starts_with("loc_") && a.ends_with(".scd")).collect();
+    languages.sort();
+    Ok(Plan { version: v, rows, faf, scds, languages })
 }
 
 /// The FAF item that wins each path (first mounted part), sorted by path: (path, item, part row).
