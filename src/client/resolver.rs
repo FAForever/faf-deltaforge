@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::store::Store;
 use crate::codec::{bsdiff_apply, zstd_decode};
-use crate::legacy::retail::RetailIndex;
+use crate::legacy::retail::{GameFiles, RetailIndex};
 use crate::repo::format::{Codec, Node, Recipe, MAX_CONTENT};
 use crate::repo::Repo;
 use crate::util::{content_hash, hash_hex};
@@ -101,14 +101,14 @@ impl Resolver<'_> {
             }
             return self.retail.read(self.retail_root, h); // hash-checked
         }
-        let node = self.nodes.get(h).ok_or_else(|| anyhow!("{path}: no usable recipe (content {h} unknown; verify your game files)"))?;
+        let node = self.nodes.get(h).ok_or_else(|| GameFiles(format!("{path}: no usable recipe (content {h} unknown; verify your game files)")))?;
         let r = node
             .recipes
             .iter()
             .filter_map(|r| self.recipe_cost(r, memo, &mut HashSet::from([h.to_string()])).0.map(|c| (c, r)))
             .min_by_key(|x| x.0)
             .map(|x| x.1)
-            .ok_or_else(|| anyhow!("{path}: no usable recipe (missing source content; verify your game files)"))?;
+            .ok_or_else(|| GameFiles(format!("{path}: no usable recipe (missing source content; verify your game files)")))?;
         let mut srcs: Vec<Vec<u8>> = vec![];
         for sh in &r.sources {
             srcs.push(self.produce_inner(sh, path, memo, false)?);

@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use ed25519_dalek::VerifyingKey;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -16,12 +16,14 @@ use crate::repo::format::{check_channel, index_key, Node, MAX_CONTENT};
 use crate::repo::{sign, Repo};
 use crate::util::mb;
 
+pub mod events;
 pub mod manifest;
 pub mod resolver;
 pub mod retail_state;
 pub mod store;
 pub mod trees;
 
+use events::{Event, Listener, Phase, Progress};
 use resolver::{Resolver, Stats};
 use store::{Store, WorkLock};
 
@@ -97,10 +99,19 @@ impl std::fmt::Display for InstallReport {
 }
 
 pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
+    install_with(repo, o, &|_| {})
+}
+
+/// [`install`], reporting its steps and progress to `listener`. The result is only returned, not
+/// reported: [`Event::Done`] and [`Event::Error`] are left to the caller.
+pub fn install_with(repo: &Repo, o: &InstallOptions, listener: Listener) -> Result<InstallReport> {
+    let phase = |phase| listener(Event::Phase { phase });
     let t0 = std::time::Instant::now();
     check_channel(o.channel)?;
     let _lock = WorkLock::acquire(o.work)?;
+    phase(Phase::CheckGame);
     let retail_state = retail_state::load(o.retail_root, o.work, o.rescan)?;
+    phase(Phase::FetchManifest);
     let (fetched, sequence, version) = fetch_manifest(repo, o)?;
     let m = fetched.manifest;
     // the game reads these archives itself: a perfect tree is no use if they are not intact
@@ -115,16 +126,23 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     let stats = Stats::default();
     let from_store = AtomicUsize::new(0);
     let resolver = Resolver { repo, retail: &retail, retail_root: o.retail_root, store: &store, nodes: m.entries.iter().chain(&m.aux).map(|e| (e.hash.as_str(), e)).collect(), stats: &stats };
+    phase(Phase::BuildFiles);
+    let mut memo = HashMap::new();
+    let expected = unique.iter().filter_map(|e| resolver.cost(&e.hash, &mut memo, &mut HashSet::new()).0).fold(0, u64::saturating_add);
+    let progress = Progress::start(listener, &stats, unique.len(), expected);
     unique.par_iter().try_for_each(|e| -> Result<()> {
         if store.check_and_touch(&e.hash, e.size)? {
             from_store.fetch_add(1, Relaxed);
-            return Ok(());
+        } else {
+            // only the final result is stored; intermediate chain contents stay in memory
+            let out = resolver.produce(&e.hash, &e.path)?;
+            store.put(&e.hash, &out)?;
         }
-        // only the final result is stored; intermediate chain contents stay in memory
-        let out = resolver.produce(&e.hash, &e.path)?;
-        store.put(&e.hash, &out)
+        progress.file_done();
+        Ok(())
     })?;
 
+    phase(Phase::Finish);
     let tree = trees::build(&m, &mounted, o.channel, &store, o.work, o.retail_root)?;
     let c = trees::cleanup(o.work, &store, o.channel, version, o.keep_trees, o.cache_limit)?;
     let r = InstallReport {

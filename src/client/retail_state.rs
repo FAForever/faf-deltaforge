@@ -13,12 +13,12 @@
 //! change that keeps size and modification time is only found by `--rescan`, and an archive that was
 //! readable but already altered at the first scan is not recognised, because manifests name the mounted
 //! archives without saying what is in them.
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use crate::legacy::retail::{list_files, read_inventory, scan_files, write_inventory, Entry, RetailIndex, RETAIL_EXE};
+use crate::legacy::retail::{list_files, read_inventory, scan_files, write_inventory, Entry, GameFiles, RetailIndex, RETAIL_EXE};
 use crate::util::write_atomic;
 
 /// Size and modification time (seconds, nanoseconds since 1970) of a file when it was scanned.
@@ -81,7 +81,7 @@ fn same_content(a: &[Entry], b: &[Entry]) -> bool {
 pub fn load(root: &Path, work: &Path, rescan: bool) -> Result<RetailState> {
     std::fs::create_dir_all(work)?;
     let (idx, stamp_file, root_file) = (work.join("retail_index.jsonl"), work.join("retail_index.stamps.json"), work.join("retail_index.root"));
-    let root_s = std::fs::canonicalize(root).with_context(|| format!("retail root {}", root.display()))?.to_string_lossy().into_owned();
+    let root_s = std::fs::canonicalize(root).with_context(|| GameFiles(format!("retail root {}", root.display())))?.to_string_lossy().into_owned();
     let same_root = std::fs::read_to_string(&root_file).is_ok_and(|r| r == root_s);
     let old_stamps = std::fs::read(&stamp_file).ok().and_then(|b| serde_json::from_slice::<Stamps>(&b).ok());
     // taken before anything is read: a file changed during the scan differs again next time
@@ -102,7 +102,7 @@ pub fn load(root: &Path, work: &Path, rescan: bool) -> Result<RetailState> {
         }
     };
     if !entries.iter().any(|e| e.entry.is_none() && e.file.eq_ignore_ascii_case(RETAIL_EXE)) {
-        bail!("{} does not look like a Forged Alliance install (no {RETAIL_EXE})", root.display());
+        return Err(GameFiles(format!("{} does not look like a Forged Alliance install (no {RETAIL_EXE})", root.display())).into());
     }
     write_inventory(&entries, &idx)?;
     write_atomic(&stamp_file, &serde_json::to_vec(&new_stamps)?)?;
@@ -186,7 +186,7 @@ impl RetailState {
             }
         }
         if !bad.is_empty() {
-            bail!("the original game is not intact: {}. Verify your game files (Steam: Properties, Installed Files), then try again; if you changed them on purpose, use --rescan", bad.join("; "));
+            return Err(GameFiles(format!("the original game is not intact: {}. Verify your game files (Steam: Properties, Installed Files), then try again; if you changed them on purpose, use --rescan", bad.join("; "))).into());
         }
         Ok(())
     }

@@ -265,6 +265,37 @@ invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NE
 - `verify` needs the legacy files: a development check, not for players (`--channel`, default `stable`).
 - `gc`: `--repo` (directory or `s3://`), `--delete`, `--grace-hours`, `--check`.
 
+## Using it from another program
+
+A FAF client can run the binary: `install --json` writes one JSON object per line to stdout. Log messages
+still go to stderr.
+
+```json
+{"event":"phase","phase":"check_game"}
+{"event":"phase","phase":"fetch_manifest"}
+{"event":"phase","phase":"build_files"}
+{"event":"progress","files":120,"files_total":2100,"download_bytes":4194304,"download_bytes_total":15728640}
+{"event":"phase","phase":"finish"}
+{"event":"done","channel":"stable","version":3841,"tree":"/path/trees/stable/3841","download_bytes":15728640,"seconds":9.5}
+```
+
+- `check_game` can take a while the first time, because the whole original game is read.
+- `progress` comes at most ten times a second. `download_bytes_total` is an estimate until the last
+  file; a file counts when it is complete, so a single large one shows no steps in between.
+- A failure ends with `{"event":"error","kind":"...","message":"..."}` and an exit code:
+
+| Exit code | `kind` | Meaning |
+|---|---|---|
+| 0 | | installed |
+| 1 | `other` | anything else, see `message` |
+| 2 | | wrong arguments (no event) |
+| 3 | `network` | the repository cannot be reached; try again later |
+| 4 | `game_files` | the original game is missing, damaged or changed; the player has to repair it |
+| 5 | `disk_full` | no space left |
+
+Programs should ignore events and fields they do not know. Stopping the process is safe: the next
+`install` continues with what is already stored. `--version` prints the version of the tool.
+
 ## Measurement commands
 
 All of these read the inputs above and write reports and CSVs into `out/` (committed, so the numbers
