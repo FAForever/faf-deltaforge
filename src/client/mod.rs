@@ -51,6 +51,8 @@ pub struct InstallReport {
     /// the installed version (resolved from the index if none was asked for)
     pub version: u32,
     pub entries: usize,
+    /// files of languages the player does not have that cannot be built without their retail archive
+    pub skipped: Vec<String>,
     pub from_store: usize,
     pub copied: usize,
     pub downloaded: usize,
@@ -92,7 +94,11 @@ impl std::fmt::Display for InstallReport {
             self.evicted.0,
             mb(self.evicted.1),
             mb(self.store_bytes)
-        )
+        )?;
+        if !self.skipped.is_empty() {
+            write!(f, "; skipped, the game is not installed in this language: {}", self.skipped.join(", "))?;
+        }
+        Ok(())
     }
 }
 
@@ -102,19 +108,20 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
     let _lock = WorkLock::acquire(o.work)?;
     let retail_state = retail_state::load(o.retail_root, o.work, o.rescan)?;
     let (fetched, sequence, version) = fetch_manifest(repo, o)?;
-    let m = fetched.manifest;
+    let mut m = fetched.manifest;
     // the game reads these archives itself: a perfect tree is no use if they are not intact
     let mounted = retail_state.mounted(&m.mounted_retail);
     retail_state.check_mounted(&mounted)?;
     let retail = retail_state.index;
     let store = Store::open(o.work)?;
 
-    // same content at several paths is built once
-    let mut seen: HashSet<&str> = HashSet::new();
-    let unique: Vec<&Node> = m.entries.iter().filter(|e| seen.insert(&e.hash)).collect();
     let stats = Stats::default();
     let from_store = AtomicUsize::new(0);
     let resolver = Resolver { repo, retail: &retail, retail_root: o.retail_root, store: &store, nodes: m.entries.iter().chain(&m.aux).map(|e| (e.hash.as_str(), e)).collect(), stats: &stats };
+    let skipped: Vec<String> = m.entries.iter().filter(|e| retail.may_lack(&e.path) && !resolver.can_build(&e.hash)).map(|e| e.path.clone()).collect();
+    // same content at several paths is built once
+    let mut seen: HashSet<&str> = HashSet::new();
+    let unique: Vec<&Node> = m.entries.iter().filter(|e| !skipped.contains(&e.path) && seen.insert(&e.hash)).collect();
     unique.par_iter().try_for_each(|e| -> Result<()> {
         if store.check_and_touch(&e.hash, e.size)? {
             from_store.fetch_add(1, Relaxed);
@@ -125,12 +132,14 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         store.put(&e.hash, &out)
     })?;
 
+    m.entries.retain(|e| !skipped.contains(&e.path));
     let tree = trees::build(&m, &mounted, o.channel, &store, o.work, o.retail_root)?;
     let c = trees::cleanup(o.work, &store, o.channel, version, o.keep_trees, o.cache_limit)?;
     let r = InstallReport {
         channel: o.channel.to_string(),
         version,
         entries: m.entries.len(),
+        skipped,
         from_store: from_store.into_inner(),
         copied: stats.copied.into_inner(),
         downloaded: stats.downloaded.into_inner(),

@@ -496,10 +496,11 @@ impl Ctx<'_> {
 
 /// Stage 5: (content, edition) pairs that edition cannot build from its own retail. Overlay recipes must
 /// use retail sources directly (no aux nodes are shipped for them); exe recipes may chain through earlier
-/// builds, which manifests carry as aux nodes.
+/// builds, which manifests carry as aux nodes. An edition without a language's retail archive may lack the
+/// files of that language ([`RetailIndex::may_lack`]), as long as another edition can build them.
 fn uncovered(retail: &[RetailIndex], jobs: &[Job], table: &RecipeTable) -> Vec<String> {
-    let mut out = vec![];
-    for (e, r) in retail.iter().enumerate() {
+    let mut reached: Vec<HashSet<&str>> = vec![];
+    for r in retail {
         let mut reach: HashSet<&str> = HashSet::new();
         loop {
             let mut grew = false;
@@ -517,7 +518,13 @@ fn uncovered(retail: &[RetailIndex], jobs: &[Job], table: &RecipeTable) -> Vec<S
                 break;
             }
         }
-        out.extend(jobs.iter().filter(|j| !reach.contains(j.hash.as_str()) && !r.has(&j.hash)).map(|j| format!("{} {} (edition {e})", j.path, j.hash)));
+        reached.push(reach);
+    }
+    let builds = |e: usize, j: &Job| reached[e].contains(j.hash.as_str()) || retail[e].has(&j.hash);
+    let mut out = vec![];
+    for (e, r) in retail.iter().enumerate() {
+        let missing = jobs.iter().filter(|j| !builds(e, j) && !(r.may_lack(&j.path) && (0..retail.len()).any(|o| builds(o, j))));
+        out.extend(missing.map(|j| format!("{} {} (edition {e})", j.path, j.hash)));
     }
     out
 }

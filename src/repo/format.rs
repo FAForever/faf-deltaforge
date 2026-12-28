@@ -63,6 +63,13 @@ pub fn manifest_key(c: &str, v: &str) -> String {
     format!("channels/{c}/manifests/{v}.json")
 }
 
+/// The retail archive with the base game's files of a language, for a path below `loc/<language>/`. Only
+/// installs in that language have it, so a file made from it cannot be built everywhere.
+pub fn language_archive(path: &str) -> Option<String> {
+    let (language, _) = path.strip_prefix("loc/")?.split_once('/')?;
+    Some(format!("loc_{language}.scd"))
+}
+
 /// Upper bound for one content (the largest real one is the ~13 MB exe); keeps a manifest from driving
 /// absurd allocations in the client.
 pub const MAX_CONTENT: u64 = 1 << 30;
@@ -211,6 +218,14 @@ mod tests {
             assert!(!valid_channel(bad), "{bad}");
         }
         assert_eq!(manifest_key("develop", "7"), "channels/develop/manifests/7.json");
+    }
+
+    #[test]
+    fn language_archives() {
+        assert_eq!(language_archive("loc/de/strings_db.lua").as_deref(), Some("loc_de.scd"));
+        for other in ["loc/readme.txt", "lua/loc/de/x.lua", "loc_de.scd"] {
+            assert_eq!(language_archive(other), None, "{other}");
+        }
     }
 
     #[test]
