@@ -117,7 +117,9 @@ context (inputs, parsed history, one `RetailIndex` per edition, derived sources,
 **Compliance gate** (`publish::gate`, using `leak`). The retail window index samples 64-byte windows
 of all retail content of all editions. For each candidate recipe, the gate counts retail bytes in the
 target that the recipe's own sources (its decoder dictionary) do not contain: what the blob would
-have to carry. Recipes over the budget (`--max-leak`, `--max-leak-exe`) are dropped. Before judging,
+have to carry. Recipes over the budget (`--max-leak`, `--max-leak-exe`) are dropped. Overlay files
+also have a limit relative to their size (`--max-leak-percent`, from 4 KiB): a large texture may carry
+as many retail bytes as a strings file that is mostly retail. Before judging,
 *dictionary repair* adds the edition's retail files that contain the uncovered windows to the sources,
 so derived files patch against everything they came from. The measurement is a lower bound (sampling).
 

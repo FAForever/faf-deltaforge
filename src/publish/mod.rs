@@ -220,7 +220,7 @@ pub fn publish(inp: &Inputs, repo: &Path, cfg: &PublishConfig) -> Result<Publish
             log::warn!("  {u}");
         }
         if !cfg.gate.allow_violations {
-            bail!("compliance gate failed: {recipes_dropped} recipes over budget leave {} (content, edition) pairs unservable; adjust --max-leak / --max-leak-exe, fix the derived sources, or pass --allow-leak-violations", uncovered.len());
+            bail!("compliance gate failed: {recipes_dropped} recipes over budget leave {} (content, edition) pairs unservable; adjust --max-leak / --max-leak-percent / --max-leak-exe, fix the derived sources, or pass --allow-leak-violations", uncovered.len());
         }
     }
 
@@ -455,7 +455,7 @@ impl Ctx<'_> {
                 }
             }
             if let Some(g) = &self.gate {
-                g.repair_dictionary(t.hits, e, &self.retail, &self.inp.roots[e], &mut sources)?;
+                g.repair_dictionary(t, e, &self.retail, &self.inp.roots[e], &mut sources)?;
             }
             if !dicts.contains(&sources) {
                 dicts.push(sources);

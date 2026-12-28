@@ -81,6 +81,9 @@ struct GateArgs {
     /// Max retail bytes a single overlay recipe may carry (lower-bound measurement)
     #[arg(long, default_value_t = 65536)]
     max_leak: u64,
+    /// Also limit them to this share of the file, in percent; applies above 4 KiB, 100 turns it off
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(0..=100))]
+    max_leak_percent: u64,
     /// Same for an exe recipe (bsdiff anchors need a literal budget, see DESIGN-NEXT.md 3.12)
     #[arg(long, default_value_t = 1048576)]
     max_leak_exe: u64,
@@ -100,7 +103,7 @@ struct GateArgs {
 
 impl GateArgs {
     fn config(self) -> GateConfig {
-        GateConfig { enabled: !self.no_leak_gate, mdiv: self.leak_mdiv, max_leak: self.max_leak, max_leak_exe: self.max_leak_exe, allow_violations: self.allow_leak_violations, report: self.leak_report }
+        GateConfig { enabled: !self.no_leak_gate, mdiv: self.leak_mdiv, max_leak: self.max_leak, max_leak_percent: self.max_leak_percent, max_leak_exe: self.max_leak_exe, allow_violations: self.allow_leak_violations, report: self.leak_report }
     }
 }
 

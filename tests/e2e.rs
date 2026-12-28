@@ -533,6 +533,24 @@ fn files_of_other_languages_are_optional() {
 }
 
 #[test]
+fn a_mostly_retail_file_is_blocked_below_the_absolute_limit() {
+    let w = World::new("leak-percent");
+    add_languages(&w);
+    let mut cfg = w.publish_config(&[100]);
+    cfg.gate.max_leak = 1 << 20; // more than the whole language files
+    let rep = publish::publish(&w.inputs, &w.repo, &cfg).unwrap();
+    assert!(rep.uncovered.is_empty() && rep.recipes_dropped > 0, "{rep:?}");
+    let report = std::fs::read_to_string(&cfg.gate.report).unwrap();
+    for l in ["us", "de"] {
+        let start = format!("loc/{l}/strings_db.lua,");
+        assert!(report.lines().any(|x| x.starts_with(&start) && x.ends_with(",true")), "{report}");
+    }
+
+    cfg.gate.max_leak_percent = 100;
+    assert_eq!(publish::publish(&w.inputs, &w.root.join("repo-off"), &cfg).unwrap().recipes_dropped, 0);
+}
+
+#[test]
 fn a_language_no_edition_can_build_fails_the_publish() {
     let w = World::new("unbuildable-loc");
     add_languages(&w);
