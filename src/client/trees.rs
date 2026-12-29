@@ -2,8 +2,8 @@
 //!
 //! A tree (`<work>/trees/<channel>/<version>/`) holds the version's overlay files as hard links (or
 //! copies) of store contents, plus `mounts.json`. `mounts.json` is written last and lists the content
-//! hashes the tree uses, so it is both the completion marker and the tree's reference list. Clean-up
-//! rules:
+//! hashes the tree uses, so it is both the completion marker and the tree's reference list. Installing a
+//! version again keeps its tree if every file in it is still the one in the store. Clean-up rules:
 //!
 //! 1. A tree without a valid `mounts.json` is incomplete (interrupted, or made by an older client): it is
 //!    removed; its files are in the store, so it is rebuilt on demand. Trees of the layout before
@@ -18,6 +18,7 @@
 //! open on Windows), the tree stays complete and keeps its references. Leftover `.del-*` folders are
 //! retried.
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,9 @@ pub struct Mounts {
     pub retail_archives: Vec<PathBuf>,
     /// content hashes of the overlay files (the store contents this tree uses)
     pub contents: Vec<String>,
+    /// hash over the paths and contents of the overlay files; empty in trees of older clients
+    #[serde(default)]
+    pub layout: String,
 }
 
 /// An installed, complete tree.
@@ -65,17 +69,58 @@ pub fn tree_dir(work: &Path, channel: &str, version: u32) -> PathBuf {
     trees_dir(work).join(channel).join(version.to_string())
 }
 
-/// Build the tree of `m` in `channel`: links (or copies) from the store, then mounts.json last. `archives`:
-/// the retail archives of this player to mount.
-pub fn build(m: &Manifest, archives: Vec<PathBuf>, channel: &str, store: &Store, work: &Path, retail_root: &Path) -> Result<PathBuf> {
-    let tree = tree_dir(work, channel, m.version);
-    if tree.exists() {
-        remove(&tree)?;
+/// Whether `tree` still holds exactly the entries of `m`, each of them the file in the store: a link shares its
+/// size and time with the store, which has just updated the time. Copies, and files somebody replaced, don't.
+fn is_intact(tree: &Path, m: &Manifest, layout: &str, store: &Store) -> bool {
+    let Ok(b) = std::fs::read(tree.join(MOUNTS_FILE)) else { return false };
+    if !serde_json::from_slice::<Mounts>(&b).is_ok_and(|t| t.layout == layout) {
+        return false;
     }
-    std::fs::create_dir_all(&tree)?;
+    let files = walkdir::WalkDir::new(tree).into_iter().filter(|e| !e.as_ref().is_ok_and(|e| e.file_type().is_dir())).count();
+    files == m.entries.len() + 1
+        && m.entries.par_iter().all(|e| {
+            let state = |p: PathBuf| p.metadata().and_then(|d| Ok((d.len(), d.modified()?)));
+            matches!((state(tree.join(&e.path)), state(store.path(&e.hash))), (Ok(a), Ok(b)) if a == b)
+        })
+}
+
+/// The tree of `m` in `channel`: links (or copies) from the store, then mounts.json last. `archives`: the
+/// retail archives of this player to mount. With `keep` a tree that is still intact stays, as linking
+/// thousands of files takes much longer than looking at them; pass false when the store got new files.
+pub fn build(m: &Manifest, archives: Vec<PathBuf>, channel: &str, store: &Store, work: &Path, retail_root: &Path, keep: bool) -> Result<(PathBuf, bool)> {
+    let tree = tree_dir(work, channel, m.version);
+    let mut paths: Vec<String> = m.entries.iter().map(|e| format!("{}\n{}\n", e.path, e.hash)).collect();
+    paths.sort();
+    let layout = crate::util::content_hash(paths.concat().as_bytes());
+    let mut contents: Vec<String> = m.entries.iter().map(|e| e.hash.clone()).collect();
+    contents.sort();
+    contents.dedup();
+    let kept = keep && is_intact(&tree, m, &layout, store);
+    let mounts = Mounts {
+        channel: channel.into(),
+        version: m.version,
+        overlay: tree.clone(),
+        retail_root: retail_root.into(),
+        retail_archives: archives,
+        contents,
+        layout,
+    };
+    if !kept {
+        link(m, &tree, store)?;
+    }
+    // also for a kept tree: its time says which versions were used last, and the archives can have changed
+    crate::util::write_atomic(&tree.join(MOUNTS_FILE), &serde_json::to_vec_pretty(&mounts)?)?;
+    Ok((tree, kept))
+}
+
+fn link(m: &Manifest, tree: &Path, store: &Store) -> Result<()> {
+    if tree.exists() {
+        remove(tree)?;
+    }
+    std::fs::create_dir_all(tree)?;
     for e in &m.entries {
         let dst = tree.join(&e.path); // validated: relative, no '..'
-        std::fs::create_dir_all(dst.parent().unwrap_or(&tree))?;
+        std::fs::create_dir_all(dst.parent().unwrap_or(tree))?;
         let src = store.path(&e.hash);
         if let Err(err) = std::fs::hard_link(&src, &dst) {
             // Never copy onto an existing file: it would be a hard link into the store, and copying would
@@ -87,19 +132,7 @@ pub fn build(m: &Manifest, archives: Vec<PathBuf>, channel: &str, store: &Store,
             std::fs::copy(&src, &dst)?;
         }
     }
-    let mut contents: Vec<String> = m.entries.iter().map(|e| e.hash.clone()).collect();
-    contents.sort();
-    contents.dedup();
-    let mounts = Mounts {
-        channel: channel.into(),
-        version: m.version,
-        overlay: tree.clone(),
-        retail_root: retail_root.into(),
-        retail_archives: archives,
-        contents,
-    };
-    crate::util::write_atomic(&tree.join(MOUNTS_FILE), &serde_json::to_vec_pretty(&mounts)?)?;
-    Ok(tree)
+    Ok(())
 }
 
 /// Complete trees, and incomplete ones as (directory, label if it was a version tree).

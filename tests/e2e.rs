@@ -184,6 +184,50 @@ fn old_trees_are_pruned_and_rebuilt_from_the_store() {
 }
 
 #[test]
+fn an_intact_tree_is_kept_and_any_other_is_built_again() {
+    let w = World::new("kept");
+    let local = Repo::Local(w.repo.clone());
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    let work = w.work("a");
+    let inst = || install(&w, &local, &w.steam, &work, 102).unwrap();
+    let r = inst();
+    assert!(!r.tree_kept);
+    let mounts = r.tree.join("mounts.json");
+    let first = std::fs::read(&mounts).unwrap();
+    assert!(inst().tree_kept);
+    assert_eq!(std::fs::read(&mounts).unwrap(), first);
+    let files: Vec<_> = walkdir::WalkDir::new(&r.tree).into_iter().map(|e| e.unwrap()).filter(|e| e.file_type().is_file() && e.path() != mounts).map(|e| e.into_path()).collect();
+    let victim = &files[0];
+    let content = std::fs::read(victim).unwrap();
+
+    let again = |what: &str| {
+        assert!(!inst().tree_kept, "{what}");
+        assert_eq!(std::fs::read(victim).unwrap(), content, "{what}");
+        assert_verified(&w, &w.steam, &work, 102);
+        assert!(inst().tree_kept, "{what}, and then nothing");
+    };
+    std::fs::remove_file(victim).unwrap();
+    again("a file is gone");
+    // same size, so only its time tells that it isn't the file of the store
+    std::fs::remove_file(victim).unwrap();
+    std::fs::write(victim, vec![b'x'; content.len()]).unwrap();
+    again("a file was replaced");
+    std::fs::write(r.tree.join("lua-of-mine.lua"), "x").unwrap();
+    again("a file too many");
+    assert!(!r.tree.join("lua-of-mine.lua").exists());
+    // written through the link, so the content in the store is damaged with it
+    std::fs::write(victim, vec![b'y'; content.len()]).unwrap();
+    again("a file was changed");
+    std::fs::remove_file(&mounts).unwrap();
+    again("interrupted");
+    // a tree of an older client doesn't say which file is where
+    let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&mounts).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("layout").unwrap();
+    std::fs::write(&mounts, serde_json::to_vec(&old).unwrap()).unwrap();
+    again("from an older client");
+}
+
+#[test]
 fn store_limit_removes_whole_trees_only() {
     use faf_deltaforge::client::trees::contents_of;
     use std::collections::HashSet;
