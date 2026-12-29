@@ -13,12 +13,12 @@
 //! change that keeps size and modification time is only found by `--rescan`, and an archive that was
 //! readable but already altered at the first scan is not recognised, because manifests name the mounted
 //! archives without saying what is in them.
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use crate::legacy::retail::{archive_name, list_files, read_inventory, scan_files, write_inventory, Entry, RetailIndex, RETAIL_EXE};
+use crate::legacy::retail::{archive_name, list_files, read_inventory, scan_files, write_inventory, Entry, GameFiles, RetailIndex, RETAIL_EXE};
 use crate::util::write_atomic;
 
 /// Size and modification time (seconds, nanoseconds since 1970) of a file when it was scanned. For times
@@ -87,7 +87,7 @@ fn same_content(a: &[Entry], b: &[Entry]) -> bool {
 pub fn load(root: &Path, work: &Path, rescan: bool) -> Result<RetailState> {
     std::fs::create_dir_all(work)?;
     let (idx, stamp_file, root_file) = (work.join("retail_index.jsonl"), work.join("retail_index.stamps.json"), work.join("retail_index.root"));
-    let root_s = std::fs::canonicalize(root).with_context(|| format!("retail root {}", root.display()))?.to_string_lossy().into_owned();
+    let root_s = std::fs::canonicalize(root).with_context(|| GameFiles(format!("retail root {}", root.display())))?.to_string_lossy().into_owned();
     let same_root = std::fs::read_to_string(&root_file).is_ok_and(|r| r == root_s);
     let old_stamps = std::fs::read(&stamp_file).ok().and_then(|b| serde_json::from_slice::<Stamps>(&b).ok());
     // taken before anything is read: a file changed during the scan differs again next time
@@ -108,7 +108,7 @@ pub fn load(root: &Path, work: &Path, rescan: bool) -> Result<RetailState> {
         }
     };
     if !entries.iter().any(|e| e.entry.is_none() && e.file.eq_ignore_ascii_case(RETAIL_EXE)) {
-        bail!("{} does not look like a Forged Alliance install (no {RETAIL_EXE})", root.display());
+        return Err(GameFiles(format!("{} does not look like a Forged Alliance install (no {RETAIL_EXE})", root.display())).into());
     }
     write_inventory(&entries, &idx)?;
     write_atomic(&stamp_file, &serde_json::to_vec(&new_stamps)?)?;
@@ -122,7 +122,26 @@ fn without(mut s: Stamps, failed: &HashSet<String>) -> Stamps {
     s
 }
 
-fn update(root: &Path, entries: Vec<Entry>, old: Stamps, now: Stamps) -> (Vec<Entry>, Stamps, BTreeMap<String, Problem>) {
+/// An archive that is only spelled differently now (`Units.scd`) is still the same one: take over the
+/// spelling, so that the comparison finds it.
+fn rename(entries: &mut [Entry], old: &mut Stamps, now: &Stamps) {
+    let known: HashSet<String> = entries.iter().map(|e| e.file.clone()).collect();
+    let added: HashMap<String, &String> = now.keys().filter(|f| !known.contains(*f)).filter_map(|f| Some((archive_name(f)?, f))).collect();
+    let renamed: HashMap<String, &String> = known.into_iter().filter(|f| !now.contains_key(f)).filter_map(|f| Some((*added.get(&archive_name(&f)?)?, f))).map(|(new, f)| (f, new)).collect();
+    for e in entries {
+        if let Some(new) = renamed.get(&e.file) {
+            e.file = new.to_string();
+        }
+    }
+    for (f, new) in renamed {
+        if let Some(s) = old.remove(&f) {
+            old.insert(new.clone(), s);
+        }
+    }
+}
+
+fn update(root: &Path, mut entries: Vec<Entry>, mut old: Stamps, now: Stamps) -> (Vec<Entry>, Stamps, BTreeMap<String, Problem>) {
+    rename(&mut entries, &mut old, &now);
     let differ: Vec<String> = now.iter().filter(|(f, s)| old.get(*f) != Some(s)).map(|(f, _)| f.clone()).collect();
     log::info!("{} retail files changed since the last scan, reading them ...", differ.len() + old.keys().filter(|f| !now.contains_key(*f)).count());
     let (scanned, failed) = scan_files(root, differ.clone());
@@ -169,15 +188,15 @@ fn update(root: &Path, entries: Vec<Entry>, old: Stamps, now: Stamps) -> (Vec<En
 impl RetailState {
     /// The archives to mount for this player, in mount order. A manifest names the language archives
     /// (`loc_*.scd`) of the publisher's editions; a player has those of their own edition, so these take
-    /// their place. A player without any keeps the manifest's list, which [`Self::check_mounted`] refuses.
+    /// their place, at the first one's position. A player without any keeps the manifest's list, which [`Self::check_mounted`] refuses.
     pub fn mounted(&self, manifest: &[String]) -> Vec<String> {
         let is_loc = |a: &&String| a.starts_with("loc_");
-        let own: Vec<String> = self.index.archives.keys().filter(is_loc).cloned().collect();
-        if own.is_empty() || !manifest.iter().any(|a| is_loc(&a)) {
-            return manifest.to_vec();
-        }
-        let mut v: Vec<String> = manifest.iter().filter(|a| !is_loc(a)).cloned().chain(own).collect();
-        v.sort();
+        let mut own: Vec<String> = self.index.archives.keys().filter(is_loc).cloned().collect();
+        let Some(at) = manifest.iter().position(|a| is_loc(&a)).filter(|_| !own.is_empty()) else { return manifest.to_vec() };
+        own.sort();
+        let mut v = manifest[..at].to_vec();
+        v.extend(own);
+        v.extend(manifest[at..].iter().filter(|a| !is_loc(a)).cloned());
         v
     }
 
@@ -192,7 +211,7 @@ impl RetailState {
             }
         }
         if !bad.is_empty() {
-            bail!("the original game is not intact: {}. Verify your game files (Steam: Properties, Installed Files), then try again; if you changed them on purpose, use --rescan", bad.join("; "));
+            return Err(GameFiles(format!("the original game is not intact: {}. Verify your game files (Steam: Properties, Installed Files), then try again; if you changed them on purpose, use --rescan", bad.join("; "))).into());
         }
         Ok(())
     }

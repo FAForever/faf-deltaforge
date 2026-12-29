@@ -78,6 +78,50 @@ fn install_from_config_only() {
     assert!(err(&cli(&w, &cfg, &["install"])).contains("config set pubkey"));
 }
 
+/// `install --json`: what a FAF client reads from stdout, and the exit code.
+#[test]
+fn json_events_for_other_programs() {
+    let w = World::new("json-cli");
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&VERSIONS)).unwrap();
+    let cfg = w.root.join("config.toml");
+    std::fs::write(&cfg, "").unwrap();
+    let (repo, key, work) = (w.repo.display().to_string(), w.keys.join("root.pub").display().to_string(), w.work("json").display().to_string());
+    let run = |retail: &std::path::Path| {
+        let o = cli(&w, &cfg, &["install", "--json", "--version", "101", "--repo", &repo, "--pubkey", &key, "--work", &work, "--retail", retail.to_str().unwrap()]);
+        let events: Vec<serde_json::Value> = String::from_utf8(o.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (o.status.code(), events)
+    };
+
+    let (code, events) = run(&w.steam);
+    assert_eq!(code, Some(0));
+    let phases: Vec<&str> = events.iter().filter_map(|e| e["phase"].as_str()).collect();
+    assert_eq!(phases, ["check_game", "fetch_manifest", "build_files", "finish"]);
+    let progress: Vec<_> = events.iter().filter(|e| e["event"] == "progress").collect();
+    let (first, last) = (progress[0], progress[progress.len() - 1]);
+    assert_eq!((&first["files"], &first["download_bytes"]), (&0.into(), &0.into()));
+    assert!(last["files_total"].as_u64().unwrap() > 0);
+    assert_eq!(last["files"], last["files_total"]);
+    assert_eq!(first["download_bytes_total"], last["download_bytes"], "the expected download is what a fresh install needs");
+    let done = events.last().unwrap();
+    assert_eq!((&done["event"], &done["version"], &done["channel"]), (&"done".into(), &101.into(), &"stable".into()));
+    assert_eq!(done["download_bytes"], last["download_bytes"]);
+    assert!(std::path::Path::new(done["tree"].as_str().unwrap()).join("mounts.json").exists());
+
+    // installed already: nothing to download
+    let (_, events) = run(&w.steam);
+    assert_eq!(events.last().unwrap()["download_bytes"], 0);
+
+    // not a game directory: the player has to act
+    let (code, events) = run(&w.root.join("nowhere"));
+    assert_eq!((code, &events.last().unwrap()["kind"]), (Some(4), &"game_files".into()));
+
+    // errors before the install starts are events too
+    let o = cli(&w, &cfg, &["install", "--json"]);
+    let e: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((o.status.code(), &e["event"], &e["kind"]), (Some(1), &"error".into(), &"other".into()));
+    assert!(e["message"].as_str().unwrap().contains("--repo"));
+}
+
 #[test]
 fn explicit_missing_config_is_an_error_but_show_and_set_create() {
     let w = World::new("config-cli-missing");

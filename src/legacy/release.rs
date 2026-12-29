@@ -40,7 +40,13 @@ impl Release {
     pub fn parse(spec: &str) -> Result<Release> {
         let (v, rest) = spec.split_once('=').with_context(|| format!("release {spec:?}: expected <version>=<dir|zip>[:<exe>]"))?;
         let version = v.trim().parse().with_context(|| format!("release {spec:?}: bad version"))?;
-        let (dir, exe) = match rest.rsplit_once(':') {
+        // the colon of a drive letter (`G:/fa.zip`) does not separate anything
+        let b = rest.as_bytes();
+        let is_drive = |i: usize| {
+            cfg!(windows) && i > 0 && b[i - 1].is_ascii_alphabetic() && (i == 1 || b[i - 2] == b':') && matches!(b.get(i + 1), Some(b'/' | b'\\'))
+        };
+        let colon = rest.rmatch_indices(':').map(|(i, _)| i).find(|&i| !is_drive(i));
+        let (dir, exe) = match colon.map(|i| (&rest[..i], &rest[i + 1..])) {
             Some((d, e)) if !d.is_empty() && !e.is_empty() => (d, Some(PathBuf::from(e))),
             _ => (rest, None),
         };
@@ -166,5 +172,20 @@ mod tests {
         assert_eq!(r.exe.as_deref(), Some(Path::new("/x/ForgedAlliance.exe")));
         assert!(Release::parse("work/fa").is_err());
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spec_with_drive_letters() {
+        for (spec, source, exe) in [
+            ("3841=G:/fa-3841.zip", "G:/fa-3841.zip", None),
+            (r"3841=G:\fa-3841.zip", r"G:\fa-3841.zip", None),
+            ("3841=G:/fa.zip:bin/fa.exe", "G:/fa.zip", Some("bin/fa.exe")),
+            ("3841=work/fa.zip:C:/fa.exe", "work/fa.zip", Some("C:/fa.exe")),
+            ("3841=G:/fa.zip:C:/fa.exe", "G:/fa.zip", Some("C:/fa.exe")),
+        ] {
+            let r = Release::parse(spec).unwrap();
+            assert_eq!((r.source.as_path(), r.exe.as_deref()), (Path::new(source), exe.map(Path::new)), "{spec}");
+        }
     }
 }

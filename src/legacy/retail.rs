@@ -1,6 +1,6 @@
 //! Retail installs: inventories (every loose file and every archive entry with its content hash) and the
 //! per-edition lookup index that publish and the client use.
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,6 +13,18 @@ use crate::util::{content_hash, content_hash_reader, describe_loc, read_file_or_
 
 /// The retail game executable, relative to the install root.
 pub const RETAIL_EXE: &str = "bin/SupremeCommander.exe";
+
+/// The player's original game is not usable as it is (missing, damaged or changed files).
+#[derive(Debug)]
+pub struct GameFiles(pub String);
+
+impl std::fmt::Display for GameFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GameFiles {}
 
 /// One loose file or archive entry of a retail install (one JSONL line of an inventory).
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -220,9 +232,9 @@ impl RetailIndex {
     pub fn read(&self, root: &Path, hash: &str) -> Result<Vec<u8>> {
         let e = &self.entries[*self.by_hash.get(hash).ok_or_else(|| anyhow!("retail content {hash} not found"))?];
         let loc = describe_loc(&e.file, e.entry.as_deref());
-        let b = read_file_or_entry(root, &e.file, e.entry.as_deref()).with_context(|| format!("reading retail {loc}"))?;
+        let b = read_file_or_entry(root, &e.file, e.entry.as_deref()).with_context(|| GameFiles(format!("reading retail {loc}")))?;
         if content_hash(&b) != hash {
-            bail!("retail {loc} changed since it was indexed (rescan the install, or verify your game files)");
+            return Err(GameFiles(format!("retail {loc} changed since it was indexed (rescan the install, or verify your game files)")).into());
         }
         Ok(b)
     }

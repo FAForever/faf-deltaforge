@@ -206,6 +206,10 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
    `--cache-mb`; if still over, remove whole trees (oldest first over all channels, never the current
    one) and evict again.
 
+**Events** (`client::events`): `install_with` reports its steps and progress to a listener. `install --json`
+prints them for FAF clients that run the binary (format and exit codes: README, "Using it from another
+program"). It is a contract with those programs: extend it, but do not rename or remove anything.
+
 **Work directory**
 
 ```
@@ -287,7 +291,7 @@ src/
   repo/            format (manifest, recipes, validation), sign (keys, index, trust),
                    transport (directory, HTTP, S3 with SigV4; size-capped gets, list, delete)
   publish/         mod (stages 1-5), gate, index (stage 6: packing, signing, retention), push, gc
-  client/          mod (install), manifest (fetch + delta chains), resolver, store, trees
+  client/          mod (install), events (progress, error kinds), manifest (fetch + delta chains), resolver, store, trees
   verify.rs        installed tree vs. reference built from the legacy zips (development)
   analysis/        measurement commands (phases 1-3); not needed by publish or install
 ```
@@ -318,8 +322,8 @@ seconds. Keep it covering every recipe kind when adding features.
 - **Launching the game.** Nothing mounts a tree yet: a generated init file that mounts `trees/<c>/<v>`
   and the listed retail archives, the FAF files outside the mod parts (`init_faf.lua`, DLLs), and a
   launcher. `verify` proves the engine-visible file set; no game has been started from a tree.
-- **Product integration.** The FAF client is Java; this is a Rust CLI and library. Open: call the
-  binary, bind the library, or reimplement the client against the repository format (section 4).
+- **Product integration.** No FAF client uses this yet. The Java and Python clients are to run the
+  binary (`install --json`); the Rust client may use the library instead.
 - **Further transfer savings.** Reverse manifest deltas for replays, skip deltas for clients far
   behind, previous-version chains for overlay files (only the exe has chains today), stored exe
   checkpoints to shorten fresh installs (1.3 GB peak memory over the full history).

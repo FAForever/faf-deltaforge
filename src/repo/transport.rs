@@ -39,6 +39,18 @@ impl std::fmt::Display for TooLarge {
 
 impl std::error::Error for TooLarge {}
 
+/// The repository did not answer, or only with temporary errors, after all retries.
+#[derive(Debug)]
+pub struct Unreachable(pub String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
 /// Most an error response body may be (it only goes into the message).
 const MAX_ERROR_BODY: u64 = 64 << 10;
 
@@ -138,8 +150,8 @@ impl Repo {
         }
     }
 
-    /// Fetch one object of at most `max` bytes. Errors: [`NotFound`], [`TooLarge`] (both typed, so
-    /// callers can tell them apart), or transport errors after retries.
+    /// Fetch one object of at most `max` bytes. Errors: [`NotFound`], [`TooLarge`] and,
+    /// after retries, [`Unreachable`] (typed, so callers can tell them apart), or others.
     pub fn get(&self, key: &str, max: u64) -> Result<Vec<u8>> {
         match self {
             Repo::Local(p) => {
@@ -244,7 +256,7 @@ fn new_agent() -> ureq::Agent {
 /// body over `max` bytes fails with [`TooLarge`] without being read further.
 fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>, max: u64) -> Result<(u16, Vec<u8>)> {
     let ag = agent();
-    let mut last = anyhow!("no attempt");
+    let mut last = String::new();
     for attempt in 0..5u32 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * (1 << attempt)));
@@ -279,13 +291,13 @@ fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8
         match res {
             Ok((st, d)) if (200..300).contains(&st) => return Ok((st, d)),
             Ok((404, _)) if method != "PUT" => return Err(NotFound(url.to_string()).into()),
-            Ok((st, d)) if st == 429 || st >= 500 => last = anyhow!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(200)])),
+            Ok((st, d)) if st == 429 || st >= 500 => last = format!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(200)])),
             Ok((st, d)) => bail!("{method} {url}: HTTP {st} {}", String::from_utf8_lossy(&d[..d.len().min(300)])),
             Err(e) if e.is::<TooLarge>() => return Err(e),
-            Err(e) => last = anyhow!("{method} {url}: {e}"),
+            Err(e) => last = format!("{method} {url}: {e}"),
         }
     }
-    Err(last).context("giving up after retries")
+    Err(Unreachable(last)).context("giving up after retries")
 }
 
 fn apply<B>(mut r: ureq::RequestBuilder<B>, headers: &[(String, String)]) -> ureq::RequestBuilder<B> {

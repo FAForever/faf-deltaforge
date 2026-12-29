@@ -433,6 +433,15 @@ fn broken_retail_archives_stop_the_install() {
     std::fs::write(&units, &good_units).unwrap();
     inst(100, true).unwrap();
 
+    // spelled differently, but the same archive
+    let other = copy.join("gamedata/Units.SCD");
+    std::fs::rename(&units, &other).unwrap();
+    let r = inst(100, false).unwrap();
+    let mounts: client::trees::Mounts = serde_json::from_slice(&std::fs::read(r.tree.join("mounts.json")).unwrap()).unwrap();
+    assert!(mounts.retail_archives.iter().any(|a| a.file_name() == other.file_name()), "{:?}", mounts.retail_archives);
+    std::fs::rename(&other, &units).unwrap();
+    inst(100, false).unwrap();
+
     // an archive this version does not mount is no obstacle, but it stays known for versions that do
     std::fs::remove_file(&old).unwrap();
     inst(102, false).unwrap();
@@ -513,9 +522,29 @@ fn any_language_archive_is_enough() {
     // the player's own language archive is watched although the manifest does not name it
     std::fs::write(loc("us"), b"broken").unwrap();
     assert!(err_text(check(false)).contains("loc_us.scd is damaged"));
+    // the manifest's order of the other archives is kept
+    let s = client::retail_state::load(&root, &work, false).unwrap();
+    assert_eq!(s.mounted(&["z.scd", "loc_de.scd", "a.scd"].map(String::from)), ["z.scd", "loc_us.scd", "a.scd"]);
     // a version that mounts no language archive gets none
     let s = client::retail_state::load(&root, &work, false).unwrap();
     assert_eq!(s.mounted(&mounted[1..]), ["units.scd"]);
+}
+
+/// Verify updates the cached inventory, so it must not run while an install does.
+#[test]
+fn verify_waits_for_a_running_install() {
+    let w = World::new("verify-lock");
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100])).unwrap();
+    let work = w.work("steam");
+    install(&w, &Repo::Local(w.repo.clone()), &w.steam, &work, 100).unwrap();
+    let lock = client::store::WorkLock::acquire(&work).unwrap();
+    std::thread::scope(|s| {
+        let v = s.spawn(|| assert_verified(&w, &w.steam, &work, 100));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!v.is_finished());
+        drop(lock);
+        v.join().unwrap();
+    });
 }
 
 #[test]

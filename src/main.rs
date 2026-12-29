@@ -3,7 +3,7 @@
 //! Output: a command's result (its report) goes to stdout; progress and diagnostics go to stderr through
 //! the `log` facade, at `info` by default (`-v` debug, `-vv` trace, `-q` warnings only, `-qq` errors
 //! only). `FAF_DELTAFORGE_LOG` takes an env_logger filter and overrides the flags, e.g. `FAF_DELTAFORGE_LOG=gate=debug` for
-//! every recipe the compliance gate drops. Everything printed has its control characters escaped.
+//! every recipe the compliance gate drops. `install --json` writes events for other programs to stdout instead. Everything printed has its control characters escaped.
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use std::fmt::Display;
@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use faf_deltaforge::client::events::{ErrorKind, Event};
 use faf_deltaforge::config::{self, Config};
 use faf_deltaforge::legacy::release::Release;
 use faf_deltaforge::legacy::Inputs;
@@ -125,7 +126,7 @@ impl ReportArgs {
 }
 
 #[derive(Parser)]
-#[command(name = "faf-deltaforge", about = "Next-generation FAF patching: prototype (publish/install/verify) and measurements")]
+#[command(name = "faf-deltaforge", version, about = "Next-generation FAF patching: prototype (publish/install/verify) and measurements")]
 struct Cli {
     /// More log output (-v debug, -vv trace)
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
@@ -170,6 +171,11 @@ fn init_logging(verbose: u8, quiet: u8) {
 /// A command's result on stdout.
 fn say(x: impl Display) {
     println!("{}", printable(&x.to_string()));
+}
+
+/// One event of `install --json` on stdout. A reader that went away does not stop the install.
+fn emit(e: Event) {
+    let _ = writeln!(std::io::stdout(), "{}", serde_json::to_string(&e).expect("events are plain data"));
 }
 
 #[derive(Subcommand)]
@@ -292,6 +298,9 @@ enum Cmd {
         keep_trees: Option<usize>,
         #[arg(long)]
         rescan: bool,
+        /// For programs: write progress and the result to stdout as JSON, one event per line
+        #[arg(long)]
+        json: bool,
     },
     /// End-to-end check of an installed tree against the legacy FAF files
     Verify {
@@ -493,6 +502,7 @@ enum Cmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose, cli.quiet);
+    let json = matches!(cli.cmd, Cmd::Install { json: true, .. });
     match run(cli.cmd, cli.config.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -502,7 +512,11 @@ fn main() -> ExitCode {
                 msg.push_str(&format!("\n  caused by: {c}"));
             }
             eprintln!("{}", printable(&msg));
-            ExitCode::FAILURE
+            let kind = ErrorKind::of(&e);
+            if json {
+                emit(Event::Error { kind, message: format!("{e:#}") });
+            }
+            ExitCode::from(kind.exit_code())
         }
     }
 }
@@ -667,7 +681,7 @@ fn run(cmd: Cmd, config_path: Option<&std::path::Path>) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Install { repo, s3, pubkey, insecure, retail, work, channel, version, cache_mb, keep_trees, rescan } => {
+        Cmd::Install { repo, s3, pubkey, insecure, retail, work, channel, version, cache_mb, keep_trees, rescan, json } => {
             let cfg = Config::load(config_path)?;
             let repo = repo.or_else(|| cfg.repo.clone()).ok_or_else(|| anyhow::anyhow!("give the repository with --repo <dir|url> or `faf-deltaforge config set repo <dir|url>`"))?;
             let s3 = s3.with_config(&cfg);
@@ -686,7 +700,13 @@ fn run(cmd: Cmd, config_path: Option<&std::path::Path>) -> Result<()> {
             let cache_mb = cache_mb.or(cfg.cache_mb).unwrap_or(config::DEFAULT_CACHE_MB);
             let keep_trees = keep_trees.or(cfg.keep_trees).unwrap_or(config::DEFAULT_KEEP_TREES);
             let o = client::InstallOptions { retail_root: &retail, work: &work, channel: &channel, version, cache_limit: cache_mb.saturating_mul(1 << 20), rescan, keep_trees, root_key: root_key.as_ref() };
-            say(client::install(&s3.repo(&repo)?, &o)?);
+            let repo = s3.repo(&repo)?;
+            if json {
+                let r = client::install_with(&repo, &o, &emit)?;
+                emit(Event::Done { channel: r.channel, version: r.version, tree: r.tree.to_string_lossy().into_owned(), download_bytes: r.download_bytes, seconds: r.seconds });
+            } else {
+                say(client::install(&repo, &o)?);
+            }
             Ok(())
         }
         Cmd::Verify { inp, retail, work, channel, version } => {
