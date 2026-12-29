@@ -200,7 +200,8 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
 6. **Store** the result atomically under its hash (`client::store`). Store hits are re-hashed before
    use; damaged files are rebuilt.
 7. **Tree** (`client::trees`): `trees/<channel>/<v>/` gets hard links (copies where links fail) to the store, then
-   `mounts.json` is written *last*: retail archives to mount, and the content hashes the tree uses.
+   `mounts.json` is written *last*: retail archives to mount, and the content hashes the tree uses. A tree that is
+   there already stays if nothing in it or in the store has changed.
 8. **Clean-up**: remove incomplete trees; keep the `--keep-trees` most recently installed *per
    channel*; evict store contents no remaining tree references (least recently used first) down to
    `--cache-mb`; if still over, remove whole trees (oldest first over all channels, never the current
@@ -216,7 +217,7 @@ trust.json                  highest sequences seen: keys.json per repo id, index
 manifests/<c>/<v>.json      per channel the 8 most recently used verified manifests (delta bases)
 store/<sha256 hex>          every built content, uncompressed, named by hash; shared by channels
 trees/<c>/<v>/...           overlay of version v of channel c: links into the store
-trees/<c>/<v>/mounts.json   {channel, version, overlay, retail_root, retail_archives, contents}
+trees/<c>/<v>/mounts.json   {channel, version, overlay, retail_root, retail_archives, contents, layout}
 trees/<c>/.del-*            trees being removed (retried if a removal failed)
 ```
 

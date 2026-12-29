@@ -57,6 +57,8 @@ pub struct InstallReport {
     pub download_bytes: u64,
     pub hops: usize,
     pub tree: PathBuf,
+    /// the tree was there already and is unchanged
+    pub tree_kept: bool,
     pub evicted: (usize, u64),
     /// trees that were removed (`channel/version`; incomplete, over the count, or for space)
     pub trees_pruned: Vec<String>,
@@ -127,7 +129,9 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
 
     // as spelled on disk: the names in the manifest are lowercase
     let archives = mounted.iter().filter_map(|a| retail.archive_files.get(a)).map(|f| o.retail_root.join(f)).collect();
-    let tree = trees::build(&m, archives, o.channel, &store, o.work, o.retail_root)?;
+    // a file that was damaged in the store is a new one there, and the tree still has the old one
+    let all_there = from_store.load(Relaxed) == unique.len();
+    let (tree, tree_kept) = trees::build(&m, archives, o.channel, &store, o.work, o.retail_root, all_there)?;
     let c = trees::cleanup(o.work, &store, o.channel, version, o.keep_trees, o.cache_limit)?;
     let r = InstallReport {
         channel: o.channel.to_string(),
@@ -139,6 +143,7 @@ pub fn install(repo: &Repo, o: &InstallOptions) -> Result<InstallReport> {
         download_bytes: stats.download_bytes.into_inner(),
         hops: stats.hops.into_inner(),
         tree,
+        tree_kept,
         evicted: (c.evicted_files, c.evicted_bytes),
         trees_pruned: c.trees_removed,
         store_bytes: c.store_bytes,
