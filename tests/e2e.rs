@@ -427,6 +427,9 @@ fn broken_retail_archives_stop_the_install() {
     }
     inst(100, true).unwrap();
     inst(100, false).unwrap();
+    // an added entry that differs only in case counts too, it hides the other one
+    common::write_zip(&units, &[("units/t1.dds", common::noise(6, 120_000)), ("units/u1.bp", common::noise(70, 3_000)), ("Units/u1.bp", common::noise(71, 3_000))]);
+    assert!(err_text(inst(100, false)).contains("gamedata/units.scd changed since it was indexed"));
     std::fs::write(&units, &good_units).unwrap();
     inst(100, true).unwrap();
 
@@ -451,6 +454,37 @@ fn broken_retail_archives_stop_the_install() {
     std::fs::remove_file(work.join("retail_index.stamps.json")).unwrap();
     inst(100, false).unwrap();
     assert!(work.join("retail_index.stamps.json").exists());
+}
+
+/// The init names the publisher's language and lowercase archives; the player has another language and other
+/// spellings. Install, mounts.json and verify all have to use the player's files.
+#[test]
+fn mounts_and_verify_use_the_players_archives() {
+    let w = World::new("spelling");
+    common::write_zip(&w.steam.join("gamedata/loc_us.scd"), &[("loc/us/strings_db.lua", common::noise(80, 500))]);
+    faf_deltaforge::legacy::retail::scan(&w.steam, &w.inputs.baselines[0]).unwrap();
+    let init = w.inputs.legacy_dir.join("init_faf.100.lua");
+    std::fs::write(&init, std::fs::read_to_string(&init).unwrap() + "allowedAssetsScd[\"loc_us.scd\"] = true\n").unwrap();
+    publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100])).unwrap();
+
+    let root = w.root.join("german");
+    copy_dir(&w.steam, &root);
+    let dir = root.join("gamedata");
+    std::fs::remove_file(dir.join("loc_us.scd")).unwrap();
+    common::write_zip(&dir.join("loc_DE.scd"), &[("loc/de/strings_db.lua", common::noise(81, 500))]);
+    std::fs::rename(dir.join("units.scd"), dir.join("UNITS.SCD")).unwrap();
+    let work = w.work("german");
+    let r = install(&w, &Repo::Local(w.repo.clone()), &root, &work, 100).unwrap();
+    let mounts: client::trees::Mounts = serde_json::from_slice(&std::fs::read(r.tree.join("mounts.json")).unwrap()).unwrap();
+    let names: Vec<_> = mounts.retail_archives.iter().map(|a| a.file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(names, ["loc_DE.scd", "old.scd", "UNITS.SCD"]);
+    assert!(mounts.retail_archives.iter().all(|a| a.is_file()));
+    assert_verified(&w, &root, &work, 100);
+
+    std::fs::write(dir.join("loc_DE.scd"), b"broken").unwrap();
+    assert!(err_text(verify(&w.inputs, &root, &work, "stable", 100)).contains("loc_de.scd is damaged"));
+    std::fs::remove_file(dir.join("loc_DE.scd")).unwrap();
+    assert!(err_text(verify(&w.inputs, &root, &work, "stable", 100)).contains("loc_de.scd is missing"));
 }
 
 /// Manifests list the language archives of the publisher's editions; a player has those of their own.

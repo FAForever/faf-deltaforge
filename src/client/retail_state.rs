@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use crate::legacy::retail::{list_files, read_inventory, scan_files, write_inventory, Entry, RetailIndex, RETAIL_EXE};
+use crate::legacy::retail::{archive_name, list_files, read_inventory, scan_files, write_inventory, Entry, RetailIndex, RETAIL_EXE};
 use crate::util::write_atomic;
 
-/// Size and modification time (seconds, nanoseconds since 1970) of a file when it was scanned.
+/// Size and modification time (seconds, nanoseconds since 1970) of a file when it was scanned. For times
+/// before 1970 the seconds are `-1 - s`, `s` and the nanoseconds counting back from 1970.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-struct Stamp(u64, u64, u32);
+struct Stamp(u64, i64, u32);
 
 type Stamps = BTreeMap<String, Stamp>;
 
@@ -51,10 +52,11 @@ pub struct RetailState {
     pub problems: BTreeMap<String, Problem>,
 }
 
-/// Lowercase name of an archive the engine can mount (`gamedata/<name>.scd`).
-fn archive_name(file: &str) -> Option<String> {
-    let f = file.to_lowercase();
-    f.strip_prefix("gamedata/").filter(|n| n.ends_with(".scd") && !n.contains('/')).map(str::to_string)
+fn stamp(m: &std::fs::Metadata) -> Option<Stamp> {
+    Some(match m.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(t) => Stamp(m.len(), t.as_secs() as i64, t.subsec_nanos()),
+        Err(e) => Stamp(m.len(), -1 - e.duration().as_secs() as i64, e.duration().subsec_nanos()),
+    })
 }
 
 /// Stamps of all files under `root`. Asked per file, not from the directory listing: Windows does not
@@ -63,16 +65,20 @@ fn stamps(root: &Path) -> Stamps {
     list_files(root)
         .into_iter()
         .filter_map(|rel| {
-            let m = std::fs::metadata(root.join(&rel)).ok()?;
-            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            Some((rel, Stamp(m.len(), t.as_secs(), t.subsec_nanos())))
+            let s = stamp(&std::fs::metadata(root.join(&rel)).ok()?)?;
+            Some((rel, s))
         })
         .collect()
 }
 
-/// Whether two scans of one file found the same content.
+/// Whether two scans of one file found the same content. Entries whose names differ only in case all
+/// count, in scan order: the first one is what [`RetailIndex`] sees.
 fn same_content(a: &[Entry], b: &[Entry]) -> bool {
-    let key = |v: &[Entry]| -> BTreeMap<String, String> { v.iter().map(|e| (e.entry.as_deref().unwrap_or("").to_lowercase(), e.hash.clone())).collect() };
+    let key = |v: &[Entry]| -> Vec<(String, String)> {
+        let mut k: Vec<_> = v.iter().map(|e| (e.entry.as_deref().unwrap_or("").to_lowercase(), e.hash.clone())).collect();
+        k.sort_by(|a, b| a.0.cmp(&b.0)); // stable
+        k
+    };
     key(a) == key(b)
 }
 
@@ -189,5 +195,27 @@ impl RetailState {
             bail!("the original game is not intact: {}. Verify your game files (Steam: Properties, Installed Files), then try again; if you changed them on purpose, use --rescan", bad.join("; "));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn stamps_tell_times_before_1970_apart() {
+        let p = std::env::temp_dir().join(format!("faf-deltaforge-stamp-{}", std::process::id()));
+        let f = std::fs::File::create(&p).unwrap();
+        let ms = Duration::from_millis;
+        let times = [UNIX_EPOCH - ms(5_500), UNIX_EPOCH - ms(5_000), UNIX_EPOCH - ms(500), UNIX_EPOCH, UNIX_EPOCH + ms(500)];
+        let s: Vec<Stamp> = times.iter().map(|t| {
+            f.set_modified(*t).unwrap();
+            stamp(&std::fs::metadata(&p).unwrap()).unwrap()
+        }).collect();
+        std::fs::remove_file(&p).unwrap();
+        for (i, a) in s.iter().enumerate() {
+            assert!(!s[..i].contains(a), "{s:?}");
+        }
     }
 }
