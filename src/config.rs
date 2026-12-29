@@ -259,8 +259,8 @@ mod tests {
     fn relative_paths_are_relative_to_the_file() {
         let d = tmp("rel");
         let f = d.join("c.toml");
-        let abs = d.join("elsewhere"); // absolute on every platform ("/abs" is not on Windows)
-        std::fs::write(&f, format!("work = \"w\"\nretail = '{}'\n", abs.display())).unwrap();
+        let abs = std::path::absolute(d.join("it's elsewhere")).unwrap(); // absolute on every platform ("/abs" is not on Windows)
+        std::fs::write(&f, format!("work = \"w\"\nretail = {}\n", toml::Value::from(abs.to_str().unwrap()))).unwrap();
         let c = Config::load(Some(&f)).unwrap();
         assert_eq!(c.work, Some(d.join("w")));
         assert_eq!(c.retail, Some(abs));

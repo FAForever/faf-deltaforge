@@ -143,7 +143,9 @@ pub fn install_with(repo: &Repo, o: &InstallOptions, listener: Listener) -> Resu
     })?;
 
     phase(Phase::Finish);
-    let tree = trees::build(&m, &mounted, o.channel, &store, o.work, o.retail_root)?;
+    // as spelled on disk: the names in the manifest are lowercase
+    let archives = mounted.iter().filter_map(|a| retail.archive_files.get(a)).map(|f| o.retail_root.join(f)).collect();
+    let tree = trees::build(&m, archives, o.channel, &store, o.work, o.retail_root)?;
     let c = trees::cleanup(o.work, &store, o.channel, version, o.keep_trees, o.cache_limit)?;
     let r = InstallReport {
         channel: o.channel.to_string(),

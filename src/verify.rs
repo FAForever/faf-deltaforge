@@ -73,7 +73,9 @@ pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, vers
     let state = retail_state::load(retail_root, work, false)?;
     let retail = &state.index;
     let pl = plan(&model, dir, version, &retail.archive_names())?;
-    state.check_mounted(&pl.scds)?;
+    // the same choice as install: the player's own language archives instead of those the init names
+    let mounted = state.mounted(&[&pl.scds[..], &pl.languages].concat());
+    state.check_mounted(&mounted)?;
     let tree = work.join("trees").join(channel).join(version.to_string());
 
     // reference: hash of every winning FAF item, read straight from the zips
@@ -95,7 +97,7 @@ pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, vers
         .into_iter()
         .flatten()
         .collect();
-    let visible = retail.visible(&pl.scds);
+    let visible = retail.visible(&mounted);
     let mut expected: HashMap<&String, &String> = visible.iter().collect();
     expected.extend(faf_ref.iter());
 

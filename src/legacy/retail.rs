@@ -52,6 +52,12 @@ fn is_archive(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(), Some("scd" | "zip" | "nxt" | "nx2"))
 }
 
+/// Lowercase name of an archive the engine can mount (`gamedata/<name>.scd`, in any case).
+pub fn archive_name(file: &str) -> Option<String> {
+    let f = file.to_lowercase();
+    f.strip_prefix("gamedata/").filter(|n| n.ends_with(".scd") && !n.contains('/')).map(str::to_string)
+}
+
 fn scan_file(root: &Path, p: &Path) -> Result<Vec<Entry>> {
     let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
     if is_archive(p) {
@@ -160,11 +166,13 @@ pub struct RetailIndex {
     pub by_crc: HashMap<(u32, u64), String>,
     /// archive name (lowercase, under gamedata/) -> (lowercase entry path -> hash)
     pub archives: HashMap<String, HashMap<String, String>>,
+    /// archive name (as in `archives`) -> file as it is spelled on disk, relative to the root
+    pub archive_files: HashMap<String, String>,
 }
 
 impl RetailIndex {
     pub fn new(entries: Vec<Entry>) -> RetailIndex {
-        let mut r = RetailIndex { entries: vec![], by_hash: HashMap::new(), by_path: HashMap::new(), by_loc: HashMap::new(), by_crc: HashMap::new(), archives: HashMap::new() };
+        let mut r = RetailIndex { entries: vec![], by_hash: HashMap::new(), by_path: HashMap::new(), by_loc: HashMap::new(), by_crc: HashMap::new(), archives: HashMap::new(), archive_files: HashMap::new() };
         for (i, e) in entries.iter().enumerate() {
             r.by_hash.entry(e.hash.clone()).or_insert(i);
             match &e.entry {
@@ -174,8 +182,8 @@ impl RetailIndex {
                     if let Some(c) = e.crc32 {
                         r.by_crc.entry((c, e.size)).or_insert(e.hash.clone());
                     }
-                    if e.file.starts_with("gamedata/") && e.file.ends_with(".scd") {
-                        let a = e.file.trim_start_matches("gamedata/").to_lowercase();
+                    if let Some(a) = archive_name(&e.file) {
+                        r.archive_files.entry(a.clone()).or_insert_with(|| e.file.clone());
                         r.archives.entry(a).or_default().entry(en.to_lowercase()).or_insert(e.hash.clone());
                     }
                 }
