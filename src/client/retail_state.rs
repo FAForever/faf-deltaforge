@@ -122,7 +122,26 @@ fn without(mut s: Stamps, failed: &HashSet<String>) -> Stamps {
     s
 }
 
-fn update(root: &Path, entries: Vec<Entry>, old: Stamps, now: Stamps) -> (Vec<Entry>, Stamps, BTreeMap<String, Problem>) {
+/// An archive that is only spelled differently now (`Units.scd`) is still the same one: take over the
+/// spelling, so that the comparison finds it.
+fn rename(entries: &mut [Entry], old: &mut Stamps, now: &Stamps) {
+    let known: HashSet<String> = entries.iter().map(|e| e.file.clone()).collect();
+    let added: HashMap<String, &String> = now.keys().filter(|f| !known.contains(*f)).filter_map(|f| Some((archive_name(f)?, f))).collect();
+    let renamed: HashMap<String, &String> = known.into_iter().filter(|f| !now.contains_key(f)).filter_map(|f| Some((*added.get(&archive_name(&f)?)?, f))).map(|(new, f)| (f, new)).collect();
+    for e in entries {
+        if let Some(new) = renamed.get(&e.file) {
+            e.file = new.to_string();
+        }
+    }
+    for (f, new) in renamed {
+        if let Some(s) = old.remove(&f) {
+            old.insert(new.clone(), s);
+        }
+    }
+}
+
+fn update(root: &Path, mut entries: Vec<Entry>, mut old: Stamps, now: Stamps) -> (Vec<Entry>, Stamps, BTreeMap<String, Problem>) {
+    rename(&mut entries, &mut old, &now);
     let differ: Vec<String> = now.iter().filter(|(f, s)| old.get(*f) != Some(s)).map(|(f, _)| f.clone()).collect();
     log::info!("{} retail files changed since the last scan, reading them ...", differ.len() + old.keys().filter(|f| !now.contains_key(*f)).count());
     let (scanned, failed) = scan_files(root, differ.clone());
@@ -169,15 +188,15 @@ fn update(root: &Path, entries: Vec<Entry>, old: Stamps, now: Stamps) -> (Vec<En
 impl RetailState {
     /// The archives to mount for this player, in mount order. A manifest names the language archives
     /// (`loc_*.scd`) of the publisher's editions; a player has those of their own edition, so these take
-    /// their place. A player without any keeps the manifest's list, which [`Self::check_mounted`] refuses.
+    /// their place, at the first one's position. A player without any keeps the manifest's list, which [`Self::check_mounted`] refuses.
     pub fn mounted(&self, manifest: &[String]) -> Vec<String> {
         let is_loc = |a: &&String| a.starts_with("loc_");
-        let own: Vec<String> = self.index.archives.keys().filter(is_loc).cloned().collect();
-        if own.is_empty() || !manifest.iter().any(|a| is_loc(&a)) {
-            return manifest.to_vec();
-        }
-        let mut v: Vec<String> = manifest.iter().filter(|a| !is_loc(a)).cloned().chain(own).collect();
-        v.sort();
+        let mut own: Vec<String> = self.index.archives.keys().filter(is_loc).cloned().collect();
+        let Some(at) = manifest.iter().position(|a| is_loc(&a)).filter(|_| !own.is_empty()) else { return manifest.to_vec() };
+        own.sort();
+        let mut v = manifest[..at].to_vec();
+        v.extend(own);
+        v.extend(manifest[at..].iter().filter(|a| !is_loc(a)).cloned());
         v
     }
 

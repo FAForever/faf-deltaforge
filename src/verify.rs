@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::client::retail_state;
+use crate::client::store::WorkLock;
 use crate::legacy::mount::{plan, winners};
 use crate::legacy::Inputs;
 use crate::repo::format::{EXE_PATH, MOUNTS_FILE};
@@ -70,11 +71,15 @@ impl VerifyReport {
 pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, version: u32) -> Result<VerifyReport> {
     let dir = &inp.legacy_dir;
     let model = inp.model(false)?;
+    // loading the retail state updates its cache, and an install may be replacing the tree
+    let _lock = WorkLock::acquire(work)?;
     let state = retail_state::load(retail_root, work, false)?;
     let retail = &state.index;
     let pl = plan(&model, dir, version, &retail.archive_names())?;
     // the same choice as install: the player's own language archives instead of those the init names
-    let mounted = state.mounted(&[&pl.scds[..], &pl.languages].concat());
+    let mut named = [&pl.scds[..], &pl.languages].concat();
+    named.sort();
+    let mounted = state.mounted(&named);
     state.check_mounted(&mounted)?;
     let tree = work.join("trees").join(channel).join(version.to_string());
 

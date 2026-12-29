@@ -86,6 +86,16 @@ impl Resolver<'_> {
         (Some(c), cut)
     }
 
+    /// Whether a usable recipe on the way to `h` needs content that neither the manifest nor the player
+    /// has, so that it can only come from the original game. If not, repairing the game does not help.
+    fn lacks_game_file<'b>(&'b self, h: &'b str, seen: &mut HashSet<&'b str>) -> bool {
+        if self.have(h) || !seen.insert(h) {
+            return false;
+        }
+        let Some(node) = self.nodes.get(h) else { return true };
+        node.recipes.iter().filter(|r| r.codec != Codec::Unknown).flat_map(|r| &r.sources).any(|s| self.lacks_game_file(s, seen))
+    }
+
     /// Build the content of `h` (verified). `path` is for messages.
     pub fn produce(&self, h: &str, path: &str) -> Result<Vec<u8>> {
         self.produce_inner(h, path, &mut HashMap::new(), true)
@@ -108,7 +118,10 @@ impl Resolver<'_> {
             .filter_map(|r| self.recipe_cost(r, memo, &mut HashSet::from([h.to_string()])).0.map(|c| (c, r)))
             .min_by_key(|x| x.0)
             .map(|x| x.1)
-            .ok_or_else(|| GameFiles(format!("{path}: no usable recipe (missing source content; verify your game files)")))?;
+            .ok_or_else(|| match self.lacks_game_file(h, &mut HashSet::new()) {
+                true => GameFiles(format!("{path}: no usable recipe (missing source content; verify your game files)")).into(),
+                false => anyhow!("{path}: no usable recipe (the repository has none that this version of the program can use)"),
+            })?;
         let mut srcs: Vec<Vec<u8>> = vec![];
         for sh in &r.sources {
             srcs.push(self.produce_inner(sh, path, memo, false)?);
@@ -152,6 +165,7 @@ impl Resolver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::events::ErrorKind;
     use crate::legacy::retail::Entry;
     use crate::util::hex;
     use std::path::PathBuf;
@@ -162,6 +176,27 @@ mod tests {
 
     fn node(path: &str, hash: &str, recipes: Vec<(Vec<String>, u64)>) -> Node {
         Node { path: path.into(), hash: hash.into(), size: 1, recipes: recipes.into_iter().map(|(sources, blob_size)| Recipe { codec: Codec::ZstdPatch, sources, blob: Some(h(0xbb)), blob_size }).collect() }
+    }
+
+    #[test]
+    fn only_missing_game_files_are_reported_as_such() {
+        let (retail, x, y, z) = (h(0x20), h(0x21), h(0x22), h(0x23));
+        let nx = node("x", &x, vec![(vec![retail], 1)]);
+        let mut ny = node("y", &y, vec![(vec![x.clone()], 1)]);
+        let nz = node("z", &z, vec![]);
+        let index = RetailIndex::new(vec![]);
+        let w = std::env::temp_dir().join(format!("faf-deltaforge-kinds-{}", std::process::id()));
+        let (store, repo, stats) = (Store::open(&w).unwrap(), Repo::Local(w.clone()), Stats::default());
+        let kind = |ny: &Node, h: &str| {
+            let r = Resolver { repo: &repo, retail: &index, retail_root: &w, store: &store, nodes: [&nx, ny, &nz].map(|n| (n.hash.as_str(), n)).into(), stats: &stats };
+            ErrorKind::of(&r.produce(h, "p").unwrap_err())
+        };
+        assert_eq!(kind(&ny, &x), ErrorKind::GameFiles);
+        assert_eq!(kind(&ny, &y), ErrorKind::GameFiles, "through a chain");
+        assert_eq!(kind(&ny, &z), ErrorKind::Other, "no recipe at all");
+        ny.recipes[0].codec = Codec::Unknown;
+        assert_eq!(kind(&ny, &y), ErrorKind::Other, "only a codec from the future");
+        std::fs::remove_dir_all(&w).unwrap();
     }
 
     /// X can be built from Y (cheap) or from retail R; Y only from X. Evaluating X first used to memoise
