@@ -86,6 +86,11 @@ impl Resolver<'_> {
         (Some(c), cut)
     }
 
+    /// Whether some chain of recipes reaches `h` from what the client holds.
+    pub fn can_build(&self, h: &str) -> bool {
+        self.cost(h, &mut Memo::new(), &mut HashSet::new()).0.is_some()
+    }
+
     /// Build the content of `h` (verified). `path` is for messages.
     pub fn produce(&self, h: &str, path: &str) -> Result<Vec<u8>> {
         self.produce_inner(h, path, &mut HashMap::new(), true)

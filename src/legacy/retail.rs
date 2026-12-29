@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use walkdir::WalkDir;
 
+use crate::repo::format::language_archive;
 use crate::util::{content_hash, content_hash_reader, describe_loc, read_file_or_entry};
 
 /// The retail game executable, relative to the install root.
@@ -197,6 +198,12 @@ impl RetailIndex {
         let mut v: Vec<String> = self.archives.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// Whether this install may lack an overlay file: it belongs to a language whose retail archive is
+    /// not there.
+    pub fn may_lack(&self, path: &str) -> bool {
+        language_archive(path).is_some_and(|a| !self.archives.contains_key(&a))
     }
 
     /// What the engine sees from these mounted archives (first archive wins): lowercase path -> hash.

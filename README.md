@@ -239,7 +239,9 @@ invariants): [`ARCHITECTURE.md`](ARCHITECTURE.md). Measured results: [`DESIGN-NE
 
 - `publish`: `--max-leak` / `--max-leak-exe` are the compliance budgets per recipe (default 64 KiB for
   overlay files, 1 MiB for exe anchors; placeholders until counsel sets them; the real history needs
-  `--max-leak 131072`). `--allow-leak-violations` publishes anyway and reports, `--leak-report` names the
+  `--max-leak 131072`). `--max-leak-percent` (default 5) also limits overlay files to a share of their
+  size, for files that are small but mostly retail; up to 4 KiB it does not apply.
+  `--allow-leak-violations` publishes anyway and reports, `--leak-report` names the
   CSV, `--exe-anchor-every N` adds periodic retail anchors to the exe chain. The index expires after
   `--index-valid-days` (default 30); publish again to re-sign. Without `--sign-key` the index is
   unsigned and clients need `--insecure`.

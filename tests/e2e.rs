@@ -518,6 +518,82 @@ fn any_language_archive_is_enough() {
     assert_eq!(s.mounted(&mounted[1..]), ["units.scd"]);
 }
 
+/// Give the editions different languages (Steam: English, GOG: German) and version 100 changed strings
+/// for both, plus a language only FAF has.
+fn add_languages(w: &World) {
+    let strings = |l: &str, seed: u64| (format!("loc/{l}/strings_db.lua"), common::noise(seed, 200_000));
+    let (us, de) = (strings("us", 80), strings("de", 81));
+    common::write_zip(&w.steam.join("gamedata/loc_us.scd"), &[(&us.0, us.1.clone())]);
+    common::write_zip(&w.gog.join("gamedata/loc_de.scd"), &[(&de.0, de.1.clone())]);
+    for (root, list) in w.inputs.roots.iter().zip(&w.inputs.baselines) {
+        faf_deltaforge::legacy::retail::scan(root, list).unwrap();
+    }
+    let legacy = &w.inputs.legacy_dir;
+    let init = legacy.join("init_faf.100.lua");
+    let allow = "allowedAssetsScd[\"loc_us.scd\"] = true\nallowedAssetsScd[\"loc_de.scd\"] = true\n";
+    std::fs::write(&init, std::fs::read_to_string(&init).unwrap() + allow).unwrap();
+    let files = [(&us.0[..], common::edit(&us.1, 9_000, 100, 82)), (&de.0[..], common::edit(&de.1, 9_000, 100, 83)), ("loc/tzm/strings_db.lua", common::noise(84, 5_000))];
+    common::write_zip(&legacy.join("lua.100.nx2"), &files);
+}
+
+#[test]
+fn files_of_other_languages_are_optional() {
+    let w = World::new("optional-loc");
+    add_languages(&w);
+    let rep = publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100])).unwrap();
+    assert!(rep.uncovered.is_empty() && rep.recipes_dropped > 0, "the gate keeps the full files out: {rep:?}");
+    let repo = Repo::Local(w.repo.clone());
+    for (name, retail, own, other) in [("steam", &w.steam, "us", "de"), ("gog", &w.gog, "de", "us")] {
+        let (work, file) = (w.work(name), |l: &str| format!("loc/{l}/strings_db.lua"));
+        for _ in 0..2 {
+            let r = install(&w, &repo, retail, &work, 100).unwrap();
+            assert_eq!(r.skipped, [file(other)], "{name}");
+            assert!(r.to_string().contains(&file(other)));
+            assert!(r.tree.join(file(own)).is_file() && r.tree.join(file("tzm")).is_file() && !r.tree.join(file(other)).exists());
+            assert_verified(&w, retail, &work, 100);
+        }
+        assert_eq!(verify(&w.inputs, retail, &work, "stable", 100).unwrap().skipped, [file(other)]);
+        // the player's own language is not optional
+        std::fs::remove_file(w.work(name).join("trees/stable/100").join(file(own))).unwrap();
+        assert!(!verify(&w.inputs, retail, &work, "stable", 100).unwrap().ok(), "{name}");
+    }
+
+    // an archive that is there but has other content is a broken game, not a missing language
+    let root = w.root.join("other-us");
+    copy_dir(&w.steam, &root);
+    common::write_zip(&root.join("gamedata/loc_us.scd"), &[("loc/us/strings_db.lua", common::noise(85, 200_000))]);
+    let e = err_text(install(&w, &repo, &root, &w.work("other"), 100));
+    assert!(e.contains("loc/us/strings_db.lua: no usable recipe"), "{e}");
+}
+
+#[test]
+fn a_mostly_retail_file_is_blocked_below_the_absolute_limit() {
+    let w = World::new("leak-percent");
+    add_languages(&w);
+    let mut cfg = w.publish_config(&[100]);
+    cfg.gate.max_leak = 1 << 20; // more than the whole language files
+    let rep = publish::publish(&w.inputs, &w.repo, &cfg).unwrap();
+    assert!(rep.uncovered.is_empty() && rep.recipes_dropped > 0, "{rep:?}");
+    let report = std::fs::read_to_string(&cfg.gate.report).unwrap();
+    for l in ["us", "de"] {
+        let start = format!("loc/{l}/strings_db.lua,");
+        assert!(report.lines().any(|x| x.starts_with(&start) && x.ends_with(",true")), "{report}");
+    }
+
+    cfg.gate.max_leak_percent = 100;
+    assert_eq!(publish::publish(&w.inputs, &w.root.join("repo-off"), &cfg).unwrap().recipes_dropped, 0);
+}
+
+#[test]
+fn a_language_no_edition_can_build_fails_the_publish() {
+    let w = World::new("unbuildable-loc");
+    add_languages(&w);
+    // neither edition has French, and each would have to be sent the other's half
+    let mixed = [&common::noise(80, 200_000)[..100_000], &common::noise(81, 200_000)[..100_000]].concat();
+    common::write_zip(&w.inputs.legacy_dir.join("lua.100.nx2"), &[("loc/fr/strings_db.lua", mixed)]);
+    assert!(err_text(publish::publish(&w.inputs, &w.repo, &w.publish_config(&[100]))).contains("compliance gate failed"));
+}
+
 #[test]
 fn compliance_gate_blocks_leaking_recipes() {
     let w = World::new("gate");

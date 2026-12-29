@@ -24,6 +24,8 @@ pub struct VerifyReport {
     pub from_faf: usize,
     /// `WRONG <path>` / `MISSING <path>`
     pub bad: Vec<String>,
+    /// files missing from the tree that this install may lack ([`RetailIndex::may_lack`])
+    pub skipped: Vec<String>,
     /// files in the tree that the engine should not see
     pub extra: Vec<String>,
     /// exe build and whether the tree's exe is identical (None: the version has no exe build)
@@ -39,10 +41,13 @@ impl std::fmt::Display for VerifyReport {
             self.checked,
             self.from_faf,
             self.checked - self.from_faf,
-            self.checked - self.bad.len(),
+            self.checked - self.bad.len() - self.skipped.len(),
             self.bad.len(),
             self.extra.len()
         )?;
+        for s in &self.skipped {
+            write!(f, "\n  SKIPPED {s}")?;
+        }
         for b in self.bad.iter().take(10) {
             write!(f, "\n  {b}")?;
         }
@@ -109,20 +114,22 @@ pub fn verify(inp: &Inputs, retail_root: &Path, work: &Path, channel: &str, vers
         .filter_map(|e| Some(e.path().strip_prefix(&tree).ok()?.to_string_lossy().replace('\\', "/")))
         .collect();
     let tree_hash: HashMap<String, String> = tree_files.par_iter().map(|p| -> Result<(String, String)> { Ok((p.clone(), content_hash(&std::fs::read(tree.join(p))?))) }).collect::<Result<_>>()?;
-    let mut bad = vec![];
+    let (mut bad, mut skipped) = (vec![], vec![]);
     for (p, exp) in &expected {
         match tree_hash.get(p.as_str()).or_else(|| visible.get(p.as_str())) {
             Some(g) if g == *exp => {}
+            None if retail.may_lack(p) => skipped.push(p.to_string()),
             Some(_) => bad.push(format!("WRONG   {p}")),
             None => bad.push(format!("MISSING {p}")),
         }
     }
     bad.sort();
+    skipped.sort();
     let mut extra: Vec<String> = tree_files.iter().filter(|p| !expected.contains_key(p) && p.as_str() != EXE_PATH).cloned().collect();
     extra.sort();
     let exe = match pl.exe_row() {
         Some(ri) => Some((tree_hash.get(EXE_PATH) == Some(&content_hash(&std::fs::read(dir.join(&model.rows[ri].name))?)), model.rows[ri].name.clone())),
         None => None,
     };
-    Ok(VerifyReport { version, checked: expected.len(), from_faf: faf_ref.len(), bad, extra, exe: exe.map(|(good, name)| (name, good)) })
+    Ok(VerifyReport { version, checked: expected.len(), from_faf: faf_ref.len(), bad, skipped, extra, exe: exe.map(|(good, name)| (name, good)) })
 }

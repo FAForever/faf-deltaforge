@@ -111,13 +111,15 @@ context (inputs, parsed history, one `RetailIndex` per edition, derived sources,
 | 2. hash | Content hash of every distinct overlay item, reading each zip once. |
 | 3. jobs | Per version the entries retail does not already provide on *every* edition; one job per distinct (path, content), remembering the previous content of the same path. |
 | 4. recipes | Parallel. Overlay: `copy` for editions that hold the content, otherwise one `zstd-patch` (or `zstd`) per distinct dictionary, plus a smaller variant that also uses the previous content. Exe: `bsdiff` from each distinct retail exe for anchor builds, and from the previous build. Every candidate passes the compliance gate. |
-| 5. coverage | Every edition must be able to build every content from its own retail alone (exe through its chain). Otherwise publish fails (or reports, with `--allow-leak-violations`). |
+| 5. coverage | Every edition must be able to build every content from its own retail alone (exe through its chain); an edition without a language's archive may lack that language's files if another edition can build them. Otherwise publish fails (or reports, with `--allow-leak-violations`). |
 | 6. manifests and index | Manifests with aux nodes for the exe chain; packed and delta blobs for every version (reused when unchanged); the index, signed by the release key after checking it is delegated in `keys.json`. |
 
 **Compliance gate** (`publish::gate`, using `leak`). The retail window index samples 64-byte windows
 of all retail content of all editions. For each candidate recipe, the gate counts retail bytes in the
 target that the recipe's own sources (its decoder dictionary) do not contain: what the blob would
-have to carry. Recipes over the budget (`--max-leak`, `--max-leak-exe`) are dropped. Before judging,
+have to carry. Recipes over the budget (`--max-leak`, `--max-leak-exe`) are dropped. Overlay files
+also have a limit relative to their size (`--max-leak-percent`, from 4 KiB): a large texture may carry
+as many retail bytes as a strings file that is mostly retail. Before judging,
 *dictionary repair* adds the edition's retail files that contain the uncovered windows to the sources,
 so derived files patch against everything they came from. The measurement is a lower bound (sampling).
 
@@ -196,7 +198,8 @@ lock work dir ─► retail index ─► verify keys.json + channel index ─►
    (retail or store). For each content it picks the recipe with the smallest total download over all
    chains (memoised, cycle-safe), builds intermediate contents in memory, and checks every blob and
    every result by hash. If no recipe is usable it stops ("verify your game files"); derived
-   content is never downloaded in full.
+   content is never downloaded in full. The one exception are files below `loc/<language>/`: if the
+   player has no `loc_<language>.scd` and nothing else to build one from, it is left out and reported.
 6. **Store** the result atomically under its hash (`client::store`). Store hits are re-hashed before
    use; damaged files are rebuilt.
 7. **Tree** (`client::trees`): `trees/<channel>/<v>/` gets hard links (copies where links fail) to the store, then
@@ -254,7 +257,7 @@ root public key (shipped with the client)
 Rules the code keeps; changes must not break them (most are covered by tests, section 10):
 
 1. Nothing published carries more retail bytes than the gate's budget; every edition can build every
-   content from its own retail alone.
+   content from its own retail alone, except files of languages it does not have.
 2. The client never modifies the retail install and never downloads derived content in full.
 3. Nothing is used before it is verified: signatures, manifest hash, blob hash, result hash, retail
    hash, store hash.
